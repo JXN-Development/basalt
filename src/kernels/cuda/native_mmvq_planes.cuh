@@ -67,10 +67,10 @@ __device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&
 // Q8_0 planes times Q8_1 columns in one fixed order at every column count: y[col][row] is (c0 + c1) + (c2 + c3), chain c
 // the blocks kbx = c, c + 4, .. in order of acc = fmaf(d_w * d_x, float(dot), acc) from 0, dot the block's exact 32-value
 // integer dot (then the softcap). Any kernel that computes those operands gives the same bits, so a column's result
-// never depends on the columns beside it, and one column (a single stream) and a batch agree. Up to 3 columns: a warp a
-// row, 4 lanes a block (dp4a, then a butterfly: the integer dot is exact in any order), 8 blocks a step. More: a block of
-// 64 rows x 64 columns on int8 tensor cores (one mma.m16n8k32 a block per 16 x 8 tile), K staged through shared memory
-// 4 blocks (one of each chain) a step. K a multiple of 256.
+// never depends on the columns beside it, and one column (a single stream) and a batch agree. Few columns: a warp a
+// row, 4 lanes a block (dp4a, then a butterfly: the integer dot is exact in any order), 8 blocks a step. More: a block
+// on int8 tensor cores (one mma.m16n8k32 a block per 16 x 8 tile), K staged through shared memory 4 blocks (one of
+// each chain) a step. K a multiple of 256.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
@@ -238,7 +238,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
 }
 
 // The segments' (up to 3) rows for ncols columns, in the order above
-// up to 3 columns: a warp a row (4 a block), lane group i (4 lanes, 8 bytes of a block each) the block kb0 + i of each
+// few columns: a warp a row (4 a block), lane group i (4 lanes, 8 bytes of a block each) the block kb0 + i of each
 // 8, so groups i and i + 4 hold chain i % 4's two blocks of the step, added in order by group i
 template<int NC>
 __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, SegArgs a, int n_in, float softcap) {
@@ -427,18 +427,19 @@ int sm_count() {
     return n;
 }
 
-// The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
-// 32 x 16 up to 16, else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small
-// matrix: the shared expert's). The wider blocks read the columns' activations once for more rows (a warp 32 rows x 16
-// columns); every shape gives a value the same chain. `tiles`: 1 to 3 columns take the 32 x 8 blocks too. Segment i's
-// rows are rows of w[i]; the four-row blocks take one matrix's segments. Past 8 columns a launch of one matrix takes the
-// kernel that reads it from its parameters (no per-block select); up to 8 every launch takes the per-segment one.
+// The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 2 columns and, when `tiles`
+// is false, for 3 or 4 columns whose 32-row blocks would underfill the card; otherwise 32 x 8 up to 8, 32 x 16 up to 16,
+// else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small matrix: the shared
+// expert's). The wider blocks read the columns' activations once for more rows (a warp 32 rows x 16 columns); every shape
+// gives a value the same chain. `tiles` forces the 32-row tile path for 1 to 3 columns. Segment i's rows are rows of w[i];
+// the four-row blocks take one matrix's segments. Past 8 columns a launch of one matrix takes the kernel that reads it from
+// its parameters (no per-block select); up to 8 every launch takes the per-segment one.
 void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap, bool tiles = false) {
-    const bool gemv = ncols <= 3 && !tiles;
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
+    bool gemv = !tiles && ncols <= 2;
     if (ncols > 16) {
         constexpr int sr[3] = {128, 64, 64}, sc[3] = {64, 64, 32};
         for (int c = 0; c < 3 && shape == 3; ++c) {
@@ -446,6 +447,10 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
             for (int i = 0; i < n_seg; ++i) blocks += (n_out[i] + sr[c] - 1) / sr[c];
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
+    } else if (!tiles && (ncols == 3 || ncols == 4)) {
+        long blocks = 0;
+        for (int i = 0; i < n_seg; ++i) blocks += (n_out[i] + 31) / 32;
+        gemv = blocks * ((ncols + 7) / 8) < sm_count();
     }
     const int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
@@ -469,6 +474,8 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         switch (ncols) {
         case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        case 3: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        case 4: launch_pdl(native_q8p_chain_gemv_kernel<4>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         }
     } else if (ncols <= 8) {

@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(256) finish_row_kernel(Finish f) {
 // pairs take 16-entry tiles; a wide batch 32-entry tiles (NVFP4: an item reads its entries' activations once for twice
 // the weight rows). Every shape gives an entry the same bits. MXFP8 rows are twice the bytes: two stages for the wider
 // tiles.
-constexpr int kNarrowPairs = 24, kSmallPairs = 128, kWidePairs = 1024;
+constexpr int kNarrowPairs = 24, kSmallPairs = 128, kWidePairs = 1024, kTmaBatchPairs = 512;
 template<int TY, int K> using Narrow = xt::Cfg<TY, K, 8, 64, 3>;
 template<int TY, int K> using Small = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, 3>;
 template<int TY, int K> using SmallGu = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, TY == xt::kNvfp4 ? 8 : 3>;
@@ -173,6 +173,7 @@ template<int TY, int K> using Wide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 :
 // expert_tile.cuh does, so an entry keeps its bits.
 using TmaGuNarrow = xt::TmaCfg<kWidth, 4, 8, 3, false, 256, 4>;
 using TmaGuSmall = xt::TmaCfg<kWidth, 4, 8, 2, false, 768, 4>;
+using TmaGuMid = xt::TmaCfg<kWidth, 6, 16, 3, false, 256, 4>;
 using TmaDownSmall = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
 
 xt::Plan plan_of(const ExpertCall& e) {
@@ -259,13 +260,14 @@ void down_tma_one(const ExpertCall& e, const Finish& f, cudaStream_t s) {
                 static_cast<const uint16_t*>(e.h), const_cast<float*>(f.a.rows));
 }
 
-bool tma_experts(const ExpertCall& e) {
+bool tma_layout(const ExpertCall& e) {
     const bk::NativeExpertLayout& L = e.L;
     return L.gu_type == xt::kNvfp4 && L.d_type == xt::kNvfp4 && L.up_type == xt::kNvfp4 && !L.gelu &&
            L.n_embd == kWidth && L.n_ff == kFf && L.gu_row == (size_t) kWidth / 64 * 36 && L.up_row == L.gu_row &&
            L.d_row == (size_t) kFf / 64 * 36 && L.up_off == (size_t) kFf * L.gu_row && L.down_off == 2 * L.up_off &&
-           L.bytes == L.down_off + (size_t) kWidth * L.d_row + 16 && e.pairs < kSmallPairs;
+           L.bytes == L.down_off + (size_t) kWidth * L.d_row + 16;
 }
+bool tma_experts(const ExpertCall& e) { return tma_layout(e) && e.pairs < kSmallPairs; }
 
 template<int TY, class C>
 void down_one(const ExpertCall& e, const Finish& f, bool fin, cudaStream_t s) {
@@ -299,9 +301,10 @@ size_t expert_tickets() { return (size_t) bk::kWindowSegsMax * (kWidth / xt::kTi
 void experts_gate_up(const ExpertCall& e, void* stream) {
     check_call(e, "experts_gate_up");
     cudaStream_t s = (cudaStream_t) stream;
-    if (tma_experts(e)) {
+    if (tma_layout(e) && e.pairs <= kTmaBatchPairs) {
         if (e.pairs < kNarrowPairs) gate_up_tma_one<kWidth, TmaGuNarrow>(e, s);
-        else gate_up_tma_one<kWidth, TmaGuSmall>(e, s);
+        else if (e.pairs < kSmallPairs) gate_up_tma_one<kWidth, TmaGuSmall>(e, s);
+        else gate_up_tma_one<kWidth, TmaGuMid>(e, s);
         check("experts_gate_up");
         return;
     }
