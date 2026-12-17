@@ -1,13 +1,16 @@
-// src/models/inkling2/kernels/experts.cu - Inkling 2's routed experts on tensor cores (the tile kernels of
-// kernels/cuda/expert_tile.cuh) with the experts' finish in the down's blocks: each segment's experts' sum, its
-// convolution over the rows before it in the window (the ring before the window) and the residual, run by the down block
-// that completes the segment's ticket for a range of channels: the same arithmetic whichever block runs it.
+// src/models/inkling2/kernels/experts.cu - Inkling 2's routed experts on tensor cores: the NVFP4 small windows' setup
+// runs the producer/consumer pipeline of kernels/cuda/expert_tma.cuh with a separate finish, and the other shapes run the
+// tile kernels of kernels/cuda/expert_tile.cuh with the finish in the down's blocks (each segment's experts' sum, its
+// convolution over the rows before it in the window and the residual, run by the block completing its ticket): the same
+// arithmetic whichever block runs it.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "kernels/cuda/expert_tile.cuh"
+#include "kernels/cuda/expert_tma.cuh"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -152,18 +155,25 @@ __global__ void __launch_bounds__(256) finish_row_kernel(Finish f) {
     ring[(size_t) (a.pos[r] % kConvRing) * kWidth + c] = x0;   // a window's slots: none its rows read before it
 }
 
-// The tile shapes by the call's pairs (rows x the experts a row takes). Few pairs (a single conversation's window) take
-// 8-entry tiles, whose weights are most of the bytes: the fewest pairs (kNarrowPairs) take the shallow tiles that keep
-// up with so few experts' weights, more take deeper pipelines (NVFP4 gate/up) or wider items (MXFP8) so more weight
-// bytes are in flight. More pairs take 16-entry tiles; a wide batch 32-entry tiles (NVFP4: an item reads its entries'
-// activations once for twice the weight rows). Every shape gives an entry the same bits. MXFP8 rows are twice the
-// bytes: two stages for the wider tiles.
+// The tile shapes by the call's pairs (rows x the experts a row takes) for the MXFP8 and wide NVFP4 calls. Below
+// kSmallPairs a single conversation's window takes 8-entry tiles: MXFP8 the 128-row shape, its rows twice the bytes. More
+// pairs take 16-entry tiles; a wide batch 32-entry tiles (NVFP4: an item reads its entries' activations once for twice
+// the weight rows). Every shape gives an entry the same bits. MXFP8 rows are twice the bytes: two stages for the wider
+// tiles.
 constexpr int kNarrowPairs = 24, kSmallPairs = 128, kWidePairs = 1024;
 template<int TY, int K> using Narrow = xt::Cfg<TY, K, 8, 64, 3>;
 template<int TY, int K> using Small = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, 3>;
 template<int TY, int K> using SmallGu = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, TY == xt::kNvfp4 ? 8 : 3>;
 template<int TY, int K> using Mid = xt::Cfg<TY, K, 16, 128, 2>;
 template<int TY, int K> using Wide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 : 64, 2>;
+
+// The NVFP4 experts of a single conversation's window on the producer/consumer pipeline
+// (kernels/cuda/expert_tma.cuh): gate/up at K 2304 staged in 256-value (the fewest pairs) or 768-value stages, down at
+// K 1152 with its whole rows copied per item as one 16-byte-aligned run. An item's entries are read once per tile as
+// expert_tile.cuh does, so an entry keeps its bits.
+using TmaGuNarrow = xt::TmaCfg<kWidth, 4, 8, 3, false, 256, 4>;
+using TmaGuSmall = xt::TmaCfg<kWidth, 4, 8, 2, false, 768, 4>;
+using TmaDownSmall = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
 
 xt::Plan plan_of(const ExpertCall& e) {
     xt::Plan p;
@@ -189,6 +199,72 @@ void gate_up_one(const ExpertCall& e, cudaStream_t s) {
     const dim3 grid((unsigned) (tiles * (2 * kFf / C::ROWS)));
     bk::launch_pdl(kern, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L, static_cast<const uint16_t*>(e.x),
                    static_cast<uint16_t*>(e.h));
+}
+
+template<typename KT, typename KF, typename... Args>
+void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+    if (bk::pdl_will_launch((const void*) kt)) {
+        bk::launch_pdl(kt, grid, block, smem, s, args...);
+        return;
+    }
+    (void) bk::pdl_consume_plain();
+    kf<<<grid, block, smem, s>>>(args...);
+}
+
+template<int KH, class C>
+void gate_up_tma_one(const ExpertCall& e, cudaStream_t s) {
+    auto* pdl = xt::gate_up_tma<KH, C, true>;
+    auto* plain = xt::gate_up_tma<KH, C, false>;
+    static thread_local int set_dev = -1, resident = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (set_dev != dev) {
+        if (C::SMEM > 48 * 1024) {
+            cudaFuncSetAttribute(pdl, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::SMEM);
+            cudaFuncSetAttribute(plain, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::SMEM);
+        }
+        int sms = 0, per = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, (const void*) pdl, C::NT, C::SMEM);
+        resident = sms * (per > 0 ? per : 1);
+        set_dev = dev;
+    }
+    const int items = xt::max_tiles(e.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
+    const dim3 grid((unsigned) std::min(items, resident));
+    launch_tile(pdl, plain, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L,
+                static_cast<const uint16_t*>(e.x), static_cast<uint16_t*>(e.h));
+}
+
+template<int KD, class C>
+void down_tma_one(const ExpertCall& e, const Finish& f, cudaStream_t s) {
+    auto* pdl = xt::down_tma<KD, C, true>;
+    auto* plain = xt::down_tma<KD, C, false>;
+    static thread_local int set_dev = -1, resident = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (set_dev != dev) {
+        if (C::SMEM > 48 * 1024) {
+            cudaFuncSetAttribute(pdl, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::SMEM);
+            cudaFuncSetAttribute(plain, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::SMEM);
+        }
+        int sms = 0, per = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, (const void*) pdl, C::NT, C::SMEM);
+        resident = sms * (per > 0 ? per : 1);
+        set_dev = dev;
+    }
+    const int items = xt::max_tiles(e.pairs, e.n_expert, C::TT) * (kWidth / C::ROWS);
+    const dim3 grid((unsigned) std::min(items, resident));
+    launch_tile(pdl, plain, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L,
+                static_cast<const uint16_t*>(e.h), const_cast<float*>(f.a.rows));
+}
+
+bool tma_experts(const ExpertCall& e) {
+    const bk::NativeExpertLayout& L = e.L;
+    return L.gu_type == xt::kNvfp4 && L.d_type == xt::kNvfp4 && L.up_type == xt::kNvfp4 && !L.gelu &&
+           L.n_embd == kWidth && L.n_ff == kFf && L.gu_row == (size_t) kWidth / 64 * 36 && L.up_row == L.gu_row &&
+           L.d_row == (size_t) kFf / 64 * 36 && L.up_off == (size_t) kFf * L.gu_row && L.down_off == 2 * L.up_off &&
+           L.bytes == L.down_off + (size_t) kWidth * L.d_row + 16 && e.pairs < kSmallPairs;
 }
 
 template<int TY, class C>
@@ -223,12 +299,16 @@ size_t expert_tickets() { return (size_t) bk::kWindowSegsMax * (kWidth / xt::kTi
 void experts_gate_up(const ExpertCall& e, void* stream) {
     check_call(e, "experts_gate_up");
     cudaStream_t s = (cudaStream_t) stream;
+    if (tma_experts(e)) {
+        if (e.pairs < kNarrowPairs) gate_up_tma_one<kWidth, TmaGuNarrow>(e, s);
+        else gate_up_tma_one<kWidth, TmaGuSmall>(e, s);
+        check("experts_gate_up");
+        return;
+    }
     const bool mx = e.L.gu_type == xt::kMxfp8;
-    if (e.pairs < kNarrowPairs) {
-        if (mx) gate_up_one<xt::kMxfp8, Narrow<xt::kMxfp8, kWidth>>(e, s);
-        else gate_up_one<xt::kNvfp4, Narrow<xt::kNvfp4, kWidth>>(e, s);
-    } else if (e.pairs < kSmallPairs) {
+    if (e.pairs < kSmallPairs) {
         if (mx) gate_up_one<xt::kMxfp8, SmallGu<xt::kMxfp8, kWidth>>(e, s);
+        else if (e.pairs < kNarrowPairs) gate_up_one<xt::kNvfp4, Narrow<xt::kNvfp4, kWidth>>(e, s);
         else gate_up_one<xt::kNvfp4, SmallGu<xt::kNvfp4, kWidth>>(e, s);
     } else if (e.pairs < kWidePairs) {
         if (mx) gate_up_one<xt::kMxfp8, Mid<xt::kMxfp8, kWidth>>(e, s);
@@ -273,11 +353,15 @@ void down_any(const ExpertCall& e, const MoeFinish& mf, int rows, bool fin, void
     if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_down: rows");
     cudaStream_t s = (cudaStream_t) stream;
     const Finish f = finish_of(e, mf, rows);
+    if (tma_experts(e)) {
+        down_tma_one<kFf, TmaDownSmall>(e, f, s);
+        check("experts_down");
+        return;
+    }
     const bool mx = e.L.gu_type == xt::kMxfp8;
-    if (e.pairs < kSmallPairs) {   // the NVFP4 down's small shape is the narrow one
-        if (!mx) down_one<xt::kNvfp4, Small<xt::kNvfp4, kFf>>(e, f, fin, s);
-        else if (e.pairs < kNarrowPairs) down_one<xt::kMxfp8, Narrow<xt::kMxfp8, kFf>>(e, f, fin, s);
-        else down_one<xt::kMxfp8, Small<xt::kMxfp8, kFf>>(e, f, fin, s);
+    if (e.pairs < kSmallPairs) {
+        if (mx) down_one<xt::kMxfp8, Small<xt::kMxfp8, kFf>>(e, f, fin, s);
+        else down_one<xt::kNvfp4, Small<xt::kNvfp4, kFf>>(e, f, fin, s);
     } else if (e.pairs < kWidePairs) {
         if (mx) down_one<xt::kMxfp8, Mid<xt::kMxfp8, kFf>>(e, f, fin, s);
         else down_one<xt::kNvfp4, Mid<xt::kNvfp4, kFf>>(e, f, fin, s);
@@ -292,7 +376,7 @@ void down_any(const ExpertCall& e, const MoeFinish& mf, int rows, bool fin, void
 // A call of few pairs runs the finish in the down's blocks; a wider one in its own kernel after them (the blocks that
 // complete the tickets come last and run the finishes at the down's occupancy: the tail would cost more than a launch)
 void experts_down(const ExpertCall& e, const MoeFinish& mf, int rows, void* stream) {
-    if (e.pairs < kSmallPairs) {
+    if (e.pairs < kSmallPairs && !tma_experts(e)) {
         down_any(e, mf, rows, true, stream);
         return;
     }

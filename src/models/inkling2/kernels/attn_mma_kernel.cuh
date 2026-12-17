@@ -293,6 +293,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
         }
     } else {
         uint4 pbuf[NI];
+        uint2 psc[NI];
         unsigned pmask = 0;
         const auto fetch_half = [&](const uint8_t* base, int c0) {
             pmask = 0;
@@ -300,14 +301,25 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
 #pragma unroll
             for (int j = 0; j < NI; ++j) {
                 const int idx = tid + j * 128;
-                const int cell = idx / (HD / kElems), d0 = (idx - cell * (HD / kElems)) * kElems;
+                const int cell = idx / (HD / kElems);
                 const int key = c0 + cell;
                 if (key >= lo_min && key <= p_max) {
                     uint32_t rkey = base_cell + (uint32_t) cell;
                     if (a.window > 0 && rkey >= cap32) rkey -= cap32;
-                    const size_t off = (size_t) rkey * kKvHeads * kRowBytes + (size_t) d0 * (FP8 ? 1 : 2);
-                    pbuf[j] = __ldcg(reinterpret_cast<const uint4*>(base + off));
+                    const size_t row_off = (size_t) rkey * kKvHeads * kRowBytes;
+                    if constexpr (NVFP4) {
+                        const int q = idx & 3;
+                        pbuf[j] = __ldcg(reinterpret_cast<const uint4*>(base + row_off + (size_t) q * 16));
+                        if (q == 0) psc[j] = __ldcg(reinterpret_cast<const uint2*>(base + row_off + HD / 2));
+                    } else {
+                        const int d0 = (idx - cell * (HD / kElems)) * kElems;
+                        const size_t off = row_off + (size_t) d0 * (FP8 ? 1 : 2);
+                        pbuf[j] = __ldcg(reinterpret_cast<const uint4*>(base + off));
+                    }
                     pmask |= 1u << j;
+                } else if constexpr (NVFP4) {
+                    pbuf[j] = make_uint4(0, 0, 0, 0);
+                    psc[j] = make_uint2(0, 0);
                 }
             }
         };
@@ -316,7 +328,26 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
             for (int j = 0; j < NI; ++j) {
                 const int idx = tid + j * 128;
                 const int cell = idx / (HD / kElems), d0 = (idx - cell * (HD / kElems)) * kElems;
-                if constexpr (FP8) {
+                if constexpr (NVFP4) {
+                    const int q = idx & 3, base_lane = lane & ~3;
+                    const uint32_t sx = __shfl_sync(0xffffffffu, psc[j].x, base_lane);
+                    const uint32_t sy = __shfl_sync(0xffffffffu, psc[j].y, base_lane);
+                    const uint32_t sc2 = ((q & 2) ? sy : sx) >> (16 * (q & 1));
+                    uint4 w0 = make_uint4(0, 0, 0, 0), w1 = make_uint4(0, 0, 0, 0);
+                    uint4 w2 = make_uint4(0, 0, 0, 0), w3 = make_uint4(0, 0, 0, 0);
+                    if ((pmask >> j) & 1u) {
+                        unsigned s0_h2, s1_h2;
+                        nvfp4_sc2_h2(sc2, s0_h2, s1_h2);
+                        w0 = decode8_nvfp4_h2(pbuf[j].x, s0_h2);
+                        w1 = decode8_nvfp4_h2(pbuf[j].y, s0_h2);
+                        w2 = decode8_nvfp4_h2(pbuf[j].z, s1_h2);
+                        w3 = decode8_nvfp4_h2(pbuf[j].w, s1_h2);
+                    }
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0]) = w0;
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0 + 8]) = w1;
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0 + 16]) = w2;
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0 + 24]) = w3;
+                } else if constexpr (FP8) {
                     uint4 w0 = make_uint4(0, 0, 0, 0), w1 = make_uint4(0, 0, 0, 0);
                     if ((pmask >> j) & 1u) {
                         w0 = fp8x8_to_f16x8(make_uint2(pbuf[j].x, pbuf[j].y));

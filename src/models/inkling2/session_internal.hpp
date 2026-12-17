@@ -122,7 +122,7 @@ struct Scratch {
     int32_t *io_d_ = nullptr, *tok_d_ = nullptr, *pos_d_ = nullptr;   // a call's tokens, positions, and segment table
     const bk::WindowSegs* at_d_ = nullptr;
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
-    static constexpr int kGuessRows = 2;        // the widest window guessed (wider ones keep the read-ahead)
+    static constexpr int kGuessRows = 4;        // the widest window guessed (wider ones keep the read-ahead)
 };
 
 // What the sessions of one model share: the forward scratch (with the layer split, the second card's too), the prompt path,
