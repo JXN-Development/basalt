@@ -103,6 +103,16 @@ Flow Request::restore() {
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     r0 = Clock::now();
     want_cvec = cvec_wanted();
+    size_t vram_idx = SIZE_MAX;
+    int64_t vram_tokens = 0;
+    std::optional<VramConversation> vram_in;
+    struct VramHold {
+        Runtime& rt;
+        VramConversation* v = nullptr;
+        ~VramHold() {
+            if (v != nullptr) rt.vram_discard(*v);
+        }
+    } vram_hold{runtime_};
     if (!restore_begin()) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
@@ -221,6 +231,7 @@ Flow Request::restore() {
     slot_ck = from.at;
     slot_chain = from.chain;
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    if (runtime_.o.prompt_cache > 0) runtime_.vram_match(ids32, runtime_.req_imgs, want_cvec, vram_idx, vram_tokens);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
@@ -228,9 +239,16 @@ Flow Request::restore() {
     // RAM guard's wait below (the read takes RAM)
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
-    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens, vram_tokens});
     incoming_lent = false;
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+    if (!from_disk && vram_idx != SIZE_MAX && vram_tokens > std::max(resume, slot_tokens) &&
+        vram_tokens >= parked.tokens) {
+        runtime_.vram_take(vram_idx, vram_in.emplace());
+        vram_hold.v = &*vram_in;
+        in_tokens = vram_tokens;
+        in_live = true;
+        slot_source = -1;
+    } else if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
@@ -390,8 +408,10 @@ Flow Request::restore() {
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
+    const int64_t need_positions = vram_in ? 0 : incoming ? in_tokens : slot_source >= 0 ? slot_tokens : n;
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume,
+                               need_positions)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -516,6 +536,29 @@ Flow Request::restore() {
         runtime_.report_conversations((long long) resume, restore_ms);
     }
     runtime_.release_park_heap();
+    if (vram_in) {
+        if (!runtime_.vram_restore(*vram_in, runtime_.err)) {
+            basalt::log::warn("basalt serve", "vram cache: restoring %lld tokens failed (%s); reading the prompt from the start",
+                              (long long) vram_in->ids.size(), runtime_.err.c_str());
+            runtime_.vram_discard(*vram_in);
+            vram_hold.v = nullptr;
+            runtime_.err.clear();
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+        } else {
+            runtime_.live = std::move(vram_in->ids);
+            runtime_.live_imgs = std::move(vram_in->imgs);
+            runtime_.cvec_cached = vram_in->cvec;
+            runtime_.checks = std::move(vram_in->checks);
+            resume = (int64_t) runtime_.live.size();
+            from_live = true;
+        }
+        vram_hold.v = nullptr;
+        vram_in.reset();
+    }
     runtime_.ckd_finish();
     if (want_cvec != runtime_.cvec_cached) {
         runtime_.live_ok = false;
