@@ -4,7 +4,7 @@ Status after the first pass: NVFP4 small-window experts use the producer/consume
 128-row tile shape, the expert guess prefetch covers 4-row windows, and NVFP4 full attention uses the half-KV path when
 `half_kv` applies. All of those are bitwise-neutral and passed the experts, NVFP4 KV and kernels parity suites.
 
-Measurements on the RTX PRO 6000 Max-Q (300 W, 188 SMs, 100 KiB shared memory per SM, 128 MiB L2), `--kv nvfp4`:
+Measurements on the RTX PRO 6000 Max-Q (300 W, 188 SMs, 100 KiB shared memory per SM, 128 MiB L2), with NVFP4 KV:
 
 - ABBA `basalt-bench` (conv, prose, `--spec 8`): conv 321.5 -> 330.3 tok/s, prose 264.1 -> 270.7 tok/s.
 - Fixed-window CLI, spec 4 short prompt: verify 6.75 -> 6.47 ms/window, 400 tokens 1468 -> 1411 ms.
@@ -73,13 +73,13 @@ the other models that use `native_q8_planes_mmvq`.
 
 ## 6. TMA experts for batched windows
 
-Evidence: the new TMA expert path is selected only for `pairs < kSmallPairs` (128), so a 12-slot server's batch windows
-of 3-8 rows per slot (288-768 pairs) stay on the old `Mid`/`Wide` tile kernels. Single-stream gains therefore do not
-necessarily carry to the concurrent-slot workload.
+Evidence: the new TMA expert path is selected only for `pairs < kSmallPairs` (128), so a concurrent-slot server's batch
+windows of several rows per slot (hundreds of pairs) stay on the old `Mid`/`Wide` tile kernels. Single-stream gains
+therefore do not necessarily carry to the concurrent-slot workload.
 
 Next: benchmark TMA configs with `TT=16/32` for gate/up and the K=1152 whole-row bulk down at rows 16, 32, 64, 128 and
 320 against the old `Mid`/`Wide` kernels, cold and with the engine's prefetch streams. Only extend the dispatch after an
-ABBA win on the 12-slot configuration; reuse the `expert_tma.cuh` kernels rather than adding variants.
+ABBA win on a concurrent-slot workload; reuse the `expert_tma.cuh` kernels rather than adding variants.
 
 ## 7. Small-window finish fusion and T=1 decode
 
@@ -105,11 +105,11 @@ invariants in `inkling2_kv_nvfp4_parity`, and be measured at 32K, 131K and 1M co
 
 ## 9. Serve/batch-path profiling
 
-Evidence: the card0 serve logs show 12 slots and 15K-50K prompts, and the single-stream gains here do not explain the
-reported gap against a different engine. `--kv nvfp4` is required for the large KV pool, so attention-kernel work should
-be measured in the real serve/batch shape (batch windows, `--max-running 12`, long context) rather than only solo CLI
+Evidence: serve logs show long prompts and concurrent slots, and the single-stream gains here do not explain the
+reported gap against a different engine. NVFP4 KV is required for the large KV pool, so attention-kernel work should be
+measured in the real serve/batch shape (batch windows, concurrent slots, long context) rather than only solo CLI
 windows.
 
-Next: profile a real multi-slot request with nsys at 16K and 64K prompts, separating verify windows by width and
+Next: profile a real multi-slot request with nsys at long prompt lengths, separating verify windows by width and
 measuring per-window wall time between `post_attn` boundaries; the existing summed kernel durations double-count PDL
 waits and are not a reliable attribution.
