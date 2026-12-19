@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/conversation_buffer.hpp"
+#include "basalt/core/conversation_budget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -439,22 +440,17 @@ bool conversation_ids_equal(const int32_t* ids, size_t n, const Token* prompt) {
 }
 
 template<class Token>
-int64_t conversation_prefix_ids(const int32_t* held, size_t n, const std::vector<ConversationImageKey>& held_imgs,
-                                const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images) {
+int64_t conversation_prefix_ids(const int32_t* held, size_t n, const std::vector<ConversationImageKey>& held_imgs, const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images) {
     // The last prompt token always starts the next verify window.
     if (n == 0 || n >= prompt.size() || !conversation_ids_equal(held, n, prompt.data())) return 0;
     size_t j = 0;
-    for (const auto& image : images) {
-        if (image.start >= (int64_t) n) continue;
-        if (j == held_imgs.size() || !(held_imgs[j++] == image)) return 0;
-    }
-    if (j != held_imgs.size()) return 0;
-    return (int64_t) n;
+    for (const auto& image : images)
+        if (image.start < (int64_t) n && (j == held_imgs.size() || !(held_imgs[j++] == image))) return 0;
+    return j == held_imgs.size() ? (int64_t) n : 0;
 }
 
 template<class Token>
-int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
+int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images) {
     return conversation_prefix_ids(c.ids.data(), c.ids.size(), c.imgs, prompt, images);
 }
 
@@ -706,15 +702,17 @@ public:
         return std::nullopt;
     }
 
-    // Reserve before allocating a snapshot. held is an incoming image removed
-    // with take() but still alive during the exchange; count it against RAM too.
+    /// Whether the budgeted tier could take an image of `incoming` bytes beside `held` at all,
+    /// eviction aside.
+    bool holds(size_t incoming, size_t held = 0, size_t warm_credit = 0) const {
+        return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
+    }
+
+    // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
     bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
-        const size_t warm = prefault_bytes();
-        const size_t extra = warm - std::min(warm, warm_credit);
-        if (extra > SIZE_MAX - held) return false;
-        held += extra;
+        held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation is evicted (the
         // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
@@ -736,10 +734,7 @@ public:
     /// Whether the RAM tier could hold this slot image after evicting other parks. Warm bytes used by the capture
     /// are already counted as part of the image.
     bool can_fit_slot(size_t incoming, size_t warm_credit = 0) const {
-        if (!enabled()) return true;
-        const size_t warm = prefault_bytes();
-        const size_t extra = warm - std::min(warm, warm_credit);
-        return incoming <= budget_ && extra <= budget_ - incoming;
+        return !enabled() || holds(incoming, 0, warm_credit);
     }
 
     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots when the cache is disabled (the caller
