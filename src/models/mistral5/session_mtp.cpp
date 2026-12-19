@@ -200,6 +200,7 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
     }
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    flush_draft_ctx();
     if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
     return {};                                                        // the row before the anchor
 }

@@ -4,11 +4,15 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
+#include "basalt/model/beside.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 namespace basalt::models::mistral5 {
 
@@ -19,10 +23,15 @@ constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
-bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
+bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                           bool read_only, bool beside) {
     const int E = g_.n_embd;
     const bool tail = rows <= chunk_from();
-    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    if ((windows || tail) && beside) {
+        err = "mistral5: a prompt piece beside decode windows ran as decode windows";
+        return false;
+    }
+    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err, read_only)) return false;
     if (windows || tail) {
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
@@ -52,9 +61,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, beside);
         bool stopped = false;
-        for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
+        constexpr int kPaceLayers = 4;
+        const int nblocks = (int) m_.blocks().size();
+        for (int bi = 0; S > 1 && bi < nblocks; ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
             // passes does: nothing continues from it.
@@ -65,11 +76,18 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     break;
                 }
             }
+            if (beside && bi % kPaceLayers == 0) {
+                const int slice = bi / kPaceLayers;
+                if (slice >= 2) prompt_->pace_wait(slice % 2);
+                model::beside_take(((int64_t) rows * std::min(kPaceLayers, nblocks - bi) + nblocks - 1) / nblocks);
+            }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
+            if (beside && (bi % kPaceLayers == kPaceLayers - 1 || bi + 1 == nblocks))
+                prompt_->pace_mark((bi / kPaceLayers) % 2, stream_);
         }
         prompt_->hold(false);
         if (stopped) {
@@ -90,10 +108,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (!m_.mtp()) continue;
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
-            if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
-            }
+            if (p0 > 0 && mtp_next_ == p0 - 1)   // the row before: its state is h_last_
+                if (!mtp_history(w, p0 - 1, 1, next.data(), h_last_, err)) return false;
             if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
             cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
             mtp_next_ = p0 + n - 1;
@@ -109,8 +125,51 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     return check(err);
 }
 
-// The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+// The prompt path's room back to the tier, before windows decode. A read beside the windows owns the path until its
+// worker finishes; the windows leave it alone meanwhile.
+bool Session::prompt_end(std::string& err) {
+    if (m_.prompt_beside_in_use() || prompt_->read_only()) return true;
+    return prompt_->end(stream_, err);
+}
+
+bool Session::release_prompt(std::string& err) {
+    if (m_.prompt_beside_in_use()) return true;
+    return prompt_->end(stream_, err);
+}
+
+bool Session::prefill_beside_ok(int rows) const { return m_.prompt_beside_ok() && m_.prompt().beside_fits(rows); }
+
+bool Session::prefill_beside_begin(int rows) {
+    if (!m_.prompt_beside_ok()) return false;
+    if (m_.prompt().exclusive_open()) {
+        std::string err;
+        if (!m_.prompt().end(m_.stream(), err)) return false;
+    }
+    if (!m_.prompt().begin_beside()) return false;
+    const core::OnDevice on(m_.device());
+    std::string err;
+    if (!m_.prompt().prepare_read_only(m_.prompt().beside_stream(), rows, err)) {
+        m_.prompt().end_beside();
+        return false;
+    }
+    return true;
+}
+
+void Session::prefill_beside_end() {
+    if (m_.prompt_beside_in_use()) m_.prompt().end_beside();
+}
+
+void Session::end_prompt() {
+    if (m_.prompt_beside_in_use() || !prompt_ || prompt_->read_only()) return;
+    std::string err;
+    if (!prompt_->end(stream_, err)) basalt::log::warn("basalt mistral5", "the prompt path: %s", err.c_str());
+}
+
+void Session::flush_draft_ctx() {
+    if (!dctx_pending_) return;
+    m_.draft_ctx(hist_.data(), (int64_t) hist_.size(), -1, stream_);
+    dctx_pending_ = false;
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
@@ -133,8 +192,46 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
-// windows of kRows rows (each window's rows kept before the next one).
+// windows of kRows rows (each window's rows kept before the next one). A piece read beside the windows runs on the
+// prompt path's stream and leaves the expert tier and the draft head untouched.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    std::optional<core::OnDevice> on;
+    if (r.beside) on.emplace(m_.device());
+    const bool beside = r.beside;
+    if (beside && !m_.prompt_beside_ok())
+        return {model::Status::Refused, "mistral5: a prompt read beside decode windows needs every expert on the main card"};
+    struct BesideGuard {
+        PromptPath* p = nullptr;
+        ~BesideGuard() { if (p) p->end_beside(); }
+    } beside_guard;
+    if (beside) {
+        if (!m_.prompt().beside_in_use()) {
+            if (!prefill_beside_begin(r.n_tokens))
+                return {model::Status::Refused, "mistral5: a prompt read is already beside the decode windows"};
+            beside_guard.p = &m_.prompt();
+        }
+        if (!m_.prompt().beside_fits(r.n_tokens))
+            return {model::Status::Refused, "mistral5: no room for the prompt path's buffers beside the decode windows"};
+    }
+    struct StreamGuard {
+        Session& s;
+        cudaStream_t main;
+        bool active = false;
+        ~StreamGuard() {
+            if (!active) return;
+            cudaStreamSynchronize(s.stream_);
+            s.stream_ = main;
+        }
+    } stream_guard{*this, stream_};
+    if (beside) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return {model::Status::Error, "mistral5: the session stream failed before the prompt"};
+        }
+        stream_ = m_.prompt().beside_stream();
+        stream_guard.active = true;
+    }
+    const bool read_only = beside;
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
@@ -147,7 +244,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    if (!beside) {
+        flush_draft_ctx();
+        m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    }
     int done = 0;
     bool windows = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -163,7 +263,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, read_only, beside))
+            return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -174,8 +275,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     head_rows_ = 0;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
-    if (done == r.n_tokens) stale_ = false;
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {model::Status::Error, std::string("mistral5: the prompt failed: ") + cudaGetErrorString(ce)};
+    }
+    if (done == r.n_tokens) {
+        stale_ = false;
+        if (beside) dctx_pending_ = true;
+    }
     return {};
 }
 
@@ -184,7 +291,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                                     model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
-    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    if (std::string e; !release_prompt(e)) return {model::Status::Error, "mistral5: " + e};
     const int E = g_.n_embd;
     std::vector<float> brk((size_t) E), end((size_t) E);
     std::vector<uint16_t> raw((size_t) E);
@@ -243,6 +350,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     stale_ = true;
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
+    flush_draft_ctx();
     const int E = g_.n_embd;
     bool windows = false;
     for (int t0 = 0; t0 < n_rows;) {

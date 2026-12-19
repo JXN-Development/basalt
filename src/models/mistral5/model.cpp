@@ -84,6 +84,10 @@ model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
 
+bool Mistral5Model::prompt_beside_ok() const { return prompt_ && tier_ && tier_->all_on_main() && prompt_->beside_stream() != nullptr; }
+
+bool Mistral5Model::prompt_beside_in_use() const { return prompt_ && prompt_->beside_in_use(); }
+
 std::string& draft_vocab_file() {
     static std::string path;
     return path;

@@ -42,12 +42,16 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
+    if (beside_) cudaStreamSynchronize(beside_);
     free_all();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
+    if (beside_) cudaStreamDestroy(beside_);
     const auto& peers = m_.tier()->peers();
     for (size_t c = 0; c < bounce_.st.size(); ++c) {
         int prev = 0;
@@ -118,9 +122,21 @@ bool PromptPath::init(std::string& err) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot create the prompt's stream beside decode windows";
+        return false;
+    }
     for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
+            return false;
+        }
+    for (cudaEvent_t* e : {&pace_[0], &pace_[1]})
+        if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create the prompt's pacing events";
             return false;
         }
     if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
@@ -152,6 +168,115 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
+}
+
+bool PromptPath::beside_ready() const {
+    return beside_ != nullptr && m_.tier() != nullptr && m_.tier()->all_on_main();
+}
+
+bool PromptPath::beside_fits(int rows) const {
+    if (!beside_ready() || rows <= 0) return false;
+    if (began_ && read_only_) return true;
+    const int want = std::min(kMaxChunk, (rows + kMinChunk - 1) / kMinChunk * kMinChunk);
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const uint64_t own = work_bytes(want) + kMargin;
+    const uint64_t floor = m_.tier()->free_floor();
+    return free_b > floor && free_b - floor >= own;
+}
+
+bool PromptPath::prepare_read_only(cudaStream_t st, int rows, std::string& err) {
+    if (!beside_ready()) {
+        err = "mistral5: a prompt read beside decode windows needs every expert on the main card";
+        return false;
+    }
+    const int want = std::min(kMaxChunk, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    if (began_ && read_only_ && rows_ >= want) return true;
+    if (began_ && read_only_) {
+        size_t free_b = 0, total_b = 0;
+        const core::ExpertTier* tier = m_.tier();
+        const uint64_t own = work_bytes(want) + kMargin;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            cudaGetLastError();
+            return true;   // keep the smaller workspace: the worker reads in chunks
+        }
+        const uint64_t floor = tier ? tier->free_floor() : 0;
+        if (free_b <= floor || free_b - floor < own) return true;
+        if (!end(st, err)) return false;
+    }
+    return begin_read_only(st, rows, err);
+}
+
+bool PromptPath::begin_read_only(cudaStream_t st, int rows, std::string& err) {
+    if (!beside_ready()) {
+        err = "mistral5: a prompt read beside decode windows needs every expert on the main card";
+        return false;
+    }
+    if (began_ && read_only_) {
+        active_stream_ = st;
+        return true;
+    }
+    if (began_ && beside_in_use()) {
+        err = "mistral5: the prompt path is still lent when a read beside decode windows starts";
+        return false;
+    }
+    if (began_ && !end(st, err)) return false;
+    fit_ = kMaxChunk;
+    const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    rows_ = want;
+    const Geometry& g = m_.geo();
+    core::ExpertTier* tier = m_.tier();
+    const int NE = g.n_expert, NL = g.n_moe;
+    const uint64_t own = work_bytes(rows_) + kMargin;
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        err = "cannot query free memory for the prompt path";
+        return false;
+    }
+    const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+    if (avail < own) {
+        err = "no room for the prompt path's buffers beside the decoding slots";
+        return false;
+    }
+    const cudaError_t status = alloc_all();
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        free_all();
+        err = std::string("cannot prepare the prompt buffers beside the decoding slots: ") + cudaGetErrorString(status);
+        return false;
+    }
+    stage_n_ = 0;
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    ram_.assign((size_t) NL, {});
+    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    bk::native_expert_gateless(L, g.clamp);
+    std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < NE; ++e) {
+            const uint8_t* dev = tier->locate(l, e).dev;
+            if (!dev) {
+                free_all();
+                err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " is not on the main card";
+                return false;
+            }
+            up[(size_t) l * NE + e] = dev;
+            dn[(size_t) l * NE + e] = dev + L.down_off;
+        }
+    cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        free_all();
+        err = "cannot write the prompt's expert tables";
+        return false;
+    }
+    began_ = true;
+    read_only_ = true;
+    active_stream_ = st;
+    return true;
 }
 
 cudaError_t PromptPath::alloc_all() {
@@ -201,13 +326,19 @@ void PromptPath::use(int s) {
     w_->io = pass_io_[(size_t) s];
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool read_only) {
+    if (read_only) return begin_read_only(st, rows, err);
+    if (began_ && read_only_ && !end(st, err)) return false;
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    if (began_ && rows_ >= want) {
+        active_stream_ = st;
+        return true;
+    }
     if (began_ && !end(st, err)) return false;
     rows_ = want;
+    read_only_ = false;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
     const int NE = g.n_expert, NL = g.n_moe;
@@ -354,15 +485,21 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     began_ = true;
+    active_stream_ = st;
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
-    cudaStreamSynchronize(st);
+    const cudaStream_t active = active_stream_ ? active_stream_ : st;
+    active_stream_ = nullptr;
+    const bool read_only = read_only_;
+    read_only_ = false;
+    cudaStreamSynchronize(active);
     cudaStreamSynchronize(copy_);
     free_all();
+    if (read_only) return true;
     return restore_tier(st, err);
 }
 

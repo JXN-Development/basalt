@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -323,7 +324,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, bool paced) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -340,7 +341,26 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
+    constexpr size_t kPaceLayers = 4;
     for (size_t bi = first; bi < end; ++bi) {
+        const bool pace_slice = paced && only_block < 0;
+        const size_t slice = (bi - first) / kPaceLayers;
+        if (pace_slice && (bi - first) % kPaceLayers == 0) {
+            if (slice >= 2) m_.prompt().pace_wait((int) slice % 2);
+            model::beside_take(((int64_t) rows * std::min<size_t>(kPaceLayers, end - bi) + (int64_t) (end - first) - 1) /
+                               (int64_t) (end - first));
+        }
+        struct PaceMark {
+            PromptPath* p = nullptr;
+            int slice = 0;
+            cudaStream_t st = nullptr;
+            ~PaceMark() { if (p) p->pace_mark(slice, st); }
+        } pace_mark;
+        if (pace_slice && ((bi - first) % kPaceLayers == kPaceLayers - 1 || bi + 1 == end)) {
+            pace_mark.p = &m_.prompt();
+            pace_mark.slice = (int) slice % 2;
+            pace_mark.st = stream_;
+        }
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);

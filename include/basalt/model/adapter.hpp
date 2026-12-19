@@ -210,6 +210,18 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// Whether a chunk of `rows` rows can read beside the windows now (its buffers and tables fit beside the running slots).
+    virtual bool prefill_beside_ok(int rows) const {
+        (void) rows;
+        return true;
+    }
+    /// Held by the serving thread across a beside read's worker: the model can stop decode windows from changing the
+    /// prompt path or the expert placement while the worker reads. `rows` is the planned piece. False refuses the read.
+    virtual bool prefill_beside_begin(int rows) {
+        (void) rows;
+        return true;
+    }
+    virtual void prefill_beside_end() {}
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }

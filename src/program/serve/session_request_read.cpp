@@ -274,9 +274,13 @@ Flow SessionRequest::read_to(int64_t to) {
                                                     runtime_.o.prompt_cache);
             const bool batch_running = rt_.batch_running();
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
-            const PromptGridSlice gs = plan_prompt_grid(
+            PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
+            if (gs.beside && !rt_.session().prefill_beside_ok((int) (gs.end - at))) {
+                gs.beside = false;
+                gs.between = true;
+            }
             const int grid = gs.grid;
             const int64_t end = gs.end;
             pr.tokens = ids32.data() + at;
@@ -378,10 +382,10 @@ Flow SessionRequest::read_to(int64_t to) {
     return Flow::proceed;
 }
 
-// One chunk of a batch admission's prompt read beside the running slots: the chunk runs on a worker thread (its kernels on
-// the model's prompt stream, at the lowest priority) while this thread runs the slots' windows (at the greatest), so the
-// slots go on decoding and the chunk takes what the card has left. The chunk and the windows share no scratch and no
-// session, so every row's bits are those of the same work run alone. `failed`: a window failed (its ERR is out).
+// One chunk of a batch admission's prompt read beside the running slots: the chunk runs on a worker thread (on the model's
+// prompt stream, paced by the step budget) while this thread runs the slots' windows, so the slots go on decoding and the
+// chunk takes what the card has left. The chunk and the windows share no scratch and no session, so every row's bits are
+// those of the same work run alone. `failed`: a window failed (its ERR is out).
 basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest& pr, bool& failed) {
     basalt::model::ModelSession& ses = rt_.session();
     basalt::model::PrefillRequest req = pr;
@@ -391,12 +395,14 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     req.live = nullptr;
     req.stop = nullptr;
     req.beside = true;
+    if (!ses.prefill_beside_begin(req.n_tokens))
+        return {basalt::model::Status::Refused, "the model cannot read a prompt beside the decode windows"};
+    struct EndBeside {
+        basalt::model::ModelSession& s;
+        ~EndBeside() { s.prefill_beside_end(); }
+    } end_beside{ses};
     std::atomic<bool> done{false};
     basalt::model::Result res;
-    std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
-        res = ses.prefill_chunk(req);
-        done.store(true, std::memory_order_release);
-    });
     basalt::model::batch_capture_held().store(true);
     struct Release {
         ~Release() { basalt::model::batch_capture_held().store(false); }
@@ -405,6 +411,10 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     auto& credit = basalt::model::beside_credit();
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
+    std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
+        res = ses.prefill_chunk(req);
+        done.store(true, std::memory_order_release);
+    });
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices

@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -55,13 +56,28 @@ public:
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
     bool init(std::string& err);
+    /// The stream a prompt read beside decode windows runs on (the greatest priority: the windows take what it leaves).
+    cudaStream_t beside_stream() const { return beside_; }
+    void pace_wait(int slice) const { cudaEventSynchronize(pace_[slice & 1]); }
+    void pace_mark(int slice, cudaStream_t st) { cudaEventRecord(pace_[slice & 1], st); }
+    /// True while a read beside the windows holds the path: decode windows must not end it.
+    bool beside_in_use() const { return beside_in_use_.load(std::memory_order_acquire); }
+    bool begin_beside() { return !beside_in_use_.exchange(true, std::memory_order_acq_rel); }
+    void end_beside() { beside_in_use_.store(false, std::memory_order_release); }
+    /// Whether every expert is on the main card (so the path can read the tier tables without changing them).
+    bool beside_ready() const;
+    /// Whether a prompt read beside the windows can allocate its buffers and expert tables in the current free room.
+    bool beside_fits(int rows) const;
+    bool prepare_read_only(cudaStream_t st, int rows, std::string& err);
+    bool read_only() const { return read_only_; }
+    bool exclusive_open() const { return began_ && !read_only_; }
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool read_only = false);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -103,6 +119,7 @@ public:
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
+    bool begin_read_only(cudaStream_t st, int rows, std::string& err);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
@@ -116,7 +133,12 @@ private:
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
+    cudaStream_t beside_ = nullptr;
+    cudaStream_t active_stream_ = nullptr;
+    bool read_only_ = false;
+    std::atomic<bool> beside_in_use_{false};
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    cudaEvent_t pace_[2] = {};
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;

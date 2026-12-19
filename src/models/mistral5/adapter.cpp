@@ -70,8 +70,8 @@ public:
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
     // every slot's cells and state come from the model's KV pool (session_state.cpp)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
-    // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
-    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // a prompt reads beside the slots' windows when every expert is on the main card; otherwise between its chunks
+    bool reads_beside(const program::CommonOptions&) const override { return true; }
     // --kv: the sparse attention's caches, the release's FP8 rows, int8 rows of the same size, or 288-byte NVFP4 rows
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}, {"nvfp4"}}; }
     // --draft-vocab: the MTP head's tokens

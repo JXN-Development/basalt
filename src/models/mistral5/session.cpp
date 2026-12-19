@@ -407,9 +407,13 @@ bool Session::settle(int64_t pos, std::string& err) {
         return true;
     }
     const int64_t kept = pos - win_pos_;
-    if (kept < 1 || kept > win_rows_) {
+    if (kept < 0 || kept > win_rows_) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
+    }
+    if (kept == 0) {   // the window was not kept: discard it and keep the state it started from
+        win_rows_ = 0;
+        return true;
     }
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);

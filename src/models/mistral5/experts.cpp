@@ -30,6 +30,7 @@ constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
+    const Mistral5Model* model = nullptr;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
@@ -323,6 +324,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    p.model = &m;
     p.n_layers = n_layers;
     p.n_expert = g.n_expert;
     p.k = g.n_used;
@@ -452,7 +454,7 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off || p.model->prompt_beside_in_use()) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
@@ -486,6 +488,7 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    if (p.model->prompt_beside_in_use()) return true;
     return p.ready(stream, err) && p.learn(err);
 }
 

@@ -174,10 +174,14 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
-    /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
-    /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
+    /// With other slots: a read's chunks on the grid; a prompt-path piece reads beside their windows when every expert
+    /// is on the main card.
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
-    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    int prefill_beside_rows() const override { return m_.prompt_beside_ok() ? chunk_from() + 1 : std::numeric_limits<int>::max(); }
+    bool prefill_beside_ok(int rows) const override;
+    bool prefill_beside_begin(int rows) override;
+    void prefill_beside_end() override;
+    void end_prompt() override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
@@ -233,7 +237,7 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool paced = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -248,8 +252,11 @@ private:
     void decode_own(Work& w, const MoeWeights& mw, int rows);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                      bool read_only = false, bool beside = false);
     bool prompt_end(std::string& err);
+    bool release_prompt(std::string& err);
+    void flush_draft_ctx();
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
@@ -299,6 +306,7 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    bool dctx_pending_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;

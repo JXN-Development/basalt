@@ -124,6 +124,10 @@ public:
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
+    /// Whether a prompt can read beside decode windows: every expert is on the main card and the prompt stream exists.
+    bool prompt_beside_ok() const;
+    /// True while a prompt read beside the decode windows holds the shared path.
+    bool prompt_beside_in_use() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.

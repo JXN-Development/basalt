@@ -23,6 +23,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    flush_draft_ctx();
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
         const int n = std::min(kRows, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
@@ -82,6 +83,7 @@ model::Result Session::copy_logits(int row, float* out) {
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
     hist_.assign(tokens, tokens + n);
+    dctx_pending_ = false;
     return {};
 }
 
@@ -107,7 +109,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     std::string e;
     core::ExpertTier* t = m_.tier();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    if (!release_prompt(e)) return {model::Status::Error, "mistral5: " + e};
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
     if (low) {

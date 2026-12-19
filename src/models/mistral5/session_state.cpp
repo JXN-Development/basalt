@@ -55,6 +55,11 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
+        if (m_.prompt_beside_in_use()) {
+            refused = true;
+            err = "the caches cannot grow to " + std::to_string(positions) + " positions while a prompt reads beside the slots";
+            return false;
+        }
         if (tier->frozen() || attempt == 3) {
             if (lent && !take_back(err)) return false;
             refused = true;
@@ -65,7 +70,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                   "; a smaller --max-context leaves more for the expert tier";
             return false;
         }
-        if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+        if (!release_prompt(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         if (attempt == 0) {
             tier->shrink();
         } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions))) {
@@ -108,7 +113,10 @@ void Session::kv_trim(int64_t positions) {
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    if (positions == 0) {
+        stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+        dctx_pending_ = false;
+    }
 }
 
 std::string Session::kv_pool_line() const {
@@ -215,6 +223,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
     stale_ = false;
+    dctx_pending_ = false;
     return {};
 }
 
@@ -262,6 +271,7 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         return {model::Status::Error, "mistral5: copying the cells failed"};
     if ((int64_t) f->hist_.size() >= positions)
         hist_.assign(f->hist_.begin(), f->hist_.begin() + (std::ptrdiff_t) positions);
+    dctx_pending_ = false;
     stale_ = true;   // until running_restored mounts the checkpoint's state
     return {};
 }
