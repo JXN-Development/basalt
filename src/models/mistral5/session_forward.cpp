@@ -370,9 +370,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const bool pace_slice = paced && only_block < 0;
         const size_t slice = (bi - first) / kPaceLayers;
         if (pace_slice && (bi - first) % kPaceLayers == 0) {
-            if (slice >= 2) m_.prompt().pace_wait((int) slice % 2);
-            model::beside_take(((int64_t) rows * std::min<size_t>(kPaceLayers, end - bi) + (int64_t) (end - first) - 1) /
-                               (int64_t) (end - first));
+            const int64_t cost = ((int64_t) rows * std::min<size_t>(kPaceLayers, end - bi) + (int64_t) (end - first) - 1) /
+                                 (int64_t) (end - first);
+            if (slice >= 2 && model::beside_credit().load(std::memory_order_relaxed) < cost)
+                m_.prompt().pace_wait((int) slice % 2);
+            model::beside_take(cost);
         }
         struct PaceMark {
             PromptPath* p = nullptr;

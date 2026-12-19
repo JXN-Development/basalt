@@ -78,8 +78,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
             if (beside && bi % kPaceLayers == 0) {
                 const int slice = bi / kPaceLayers;
-                if (slice >= 2) prompt_->pace_wait(slice % 2);
-                model::beside_take(((int64_t) rows * std::min(kPaceLayers, nblocks - bi) + nblocks - 1) / nblocks);
+                const int64_t cost = ((int64_t) rows * std::min(kPaceLayers, nblocks - bi) + nblocks - 1) / nblocks;
+                if (slice >= 2 && model::beside_credit().load(std::memory_order_relaxed) < cost) prompt_->pace_wait(slice % 2);
+                model::beside_take(cost);
             }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
