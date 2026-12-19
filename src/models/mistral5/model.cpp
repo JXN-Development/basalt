@@ -400,17 +400,23 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     slots_ = std::max(1, req.sessions);
     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
     // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
-    // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
-    // then every slot's state is left free at the start.
+    // each beside) is its least. When the card has more, the pool takes the room past the shared scratch, the kernel
+    // modules' room, the reserve and the slots' window graphs: its grow lowers the expert tier's copies as it maps
+    // (Session::ensure). The start's placement leaves room for one slot's state (continuous.md): the others' map as they
+    // run, unless the tier is frozen and cannot give any up: then every slot's state is left free at the start.
+    const uint64_t slot_sz = slot_bytes(g, mtp_);
+    const uint64_t scratch = batch_bytes(g, batch_rows_, want);
     const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
-    kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
-    const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
-                          batch_bytes(g, batch_rows_, want) + kModuleRoom;
+    const uint64_t least = cells + (uint64_t) slots_ * slot_sz;
+    const uint64_t kept = scratch + kModuleRoom + (uint64_t) reserve.mib * kMiB +
+                          (uint64_t) slots_ * kSlotGraphs;
+    const uint64_t room = free_b > kept ? free_b - kept : 0;
+    kv_pool_.pool.set_budget(std::max(least, room));
+    const uint64_t need = cells + core::policy::slot_state_room(slot_sz, slots_, req.diag_tier_frozen) + scratch + kModuleRoom;
     reserve_mib_ = reserve.mib;
-    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
+    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (one conversation's cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+                      (double) slot_sz / 1048576.0, (double) scratch / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +

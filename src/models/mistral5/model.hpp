@@ -24,6 +24,8 @@ constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
+/// A slot's window graphs: counted beside its mapped state and cells in the pool's budget and the start's placement.
+constexpr uint64_t kSlotGraphs = 64ull << 20;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
@@ -141,7 +143,8 @@ public:
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
+    /// The sessions' KV pool: sized from the card's room past the scratch, reserve and slot graphs, at least one
+    /// conversation of the whole context and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
 

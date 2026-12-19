@@ -177,7 +177,7 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
 }
 
 uint64_t slot_bytes(const Geometry& g, bool mtp) {
-    return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
+    return fixed_bytes(g, mtp) + kSlotGraphs;   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
