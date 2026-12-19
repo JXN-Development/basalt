@@ -44,8 +44,8 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const int max_tok = 256;
     int bad = 0;
-    for (const int n_in : {2048, 4096, 512}) {
-        for (const int n_out : {32, 128, 257, 512, 2048}) {
+    for (const int n_in : {2048, 4096, 512, 3072, 768}) {
+        for (const int n_out : {32, 128, 257, 512, 2048, 144, 768, 3072}) {
             std::vector<uint16_t> w((size_t) n_out * n_in);
             for (auto& v : w) v = f2bf16(nd(rng) * 0.05f);
             std::vector<float> x((size_t) max_tok * n_in);
@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up x");
             for (int t = 0; t < max_tok; ++t) k::bf16_gemv_fp32_mmvf(dx + (size_t) t * n_in, dw, dref + (size_t) t * n_out, n_in, n_out, nullptr);
             const std::vector<float> ref = down(dref, (size_t) max_tok * n_out);
-            for (const int n_tok : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 240, 256}) {
+            for (const int n_tok : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 128, 240, 256}) {
                 ck(cudaMemset(dy, 0, (size_t) max_tok * n_out * 4), "clr");
                 k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
                 std::vector<float> got = down(dy, (size_t) max_tok * n_out);
@@ -83,10 +83,13 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (n_in == 2048 && (n_out == 128 || n_out == 257 || n_out == 512)) {
+            if ((n_in == 2048 && (n_out == 128 || n_out == 257 || n_out == 512)) ||
+                (n_in == 3072 && n_out == 3072) || (n_in == 768 && n_out == 768)) {
                 cudaEvent_t a, b;
                 cudaEventCreate(&a); cudaEventCreate(&b);
-                for (const int n_tok : {64, 110, 240}) {
+                const std::vector<int> toks = n_in == 2048 ? std::vector<int>{64, 110, 240}
+                                                          : std::vector<int>{16, 32, 64, 128};
+                for (const int n_tok : toks) {
                     cudaEventRecord(a);
                     for (int i = 0; i < iters; ++i) k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
                     cudaEventRecord(b);

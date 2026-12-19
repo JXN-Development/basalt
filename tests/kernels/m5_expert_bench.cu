@@ -2,17 +2,19 @@
 // squared ReLU, 10 of 512 a row) through moe_plan and native_expert_grouped: 28 layers of distinct blobs (L2-cold),
 // replayed as one graph; the time a layer and an FNV hash of the outputs (the bits two builds must share).
 //
-//     build/m5_expert_bench [rows (1..8)] [iters] [latent] [n_ff]
+//     build/m5_expert_bench [rows (1..128)] [iters] [latent] [n_ff] [gy[,gy...]]
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace K = basalt::kernels;
@@ -23,6 +25,18 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const int rows = argc > 1 ? std::atoi(argv[1]) : 1, iters = argc > 2 ? std::atoi(argv[2]) : 50;
     const int NL = 28, NE = 512, KU = 10, LT = argc > 3 ? std::atoi(argv[3]) : 768, FF = argc > 4 ? std::atoi(argv[4]) : 4096;
+    std::vector<int64_t> gys;
+    if (argc > 5) {
+        const char* p = argv[5];
+        while (*p) {
+            char* end = nullptr;
+            const long v = std::strtol(p, &end, 10);
+            if (end == p) break;
+            gys.push_back((int64_t) v);
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
+    if (gys.empty()) gys.push_back(0);
     const int pairs = rows * KU, nexp = std::min(pairs, NE);
     K::NativeExpertLayout L = K::native_expert_layout(39, 39, LT, FF);
     K::native_expert_gateless(L, 16.0f);
@@ -44,7 +58,12 @@ int main(int argc, char** argv) {
         for (int e = 0; e < nexp; ++e) tab[(size_t) l * NE + e * (NE / nexp)] = (unsigned long long) blobs[(size_t) l * nexp + e];
     std::vector<int32_t> ids((size_t) rows * KU);
     for (int r = 0; r < rows; ++r)
-        for (int j = 0; j < KU; ++j) ids[(size_t) r * KU + j] = ((r * 3 + j) % nexp) * (NE / nexp);
+        for (int j = 0; j < KU; ++j) {
+            const int at = r * KU + j;
+            // wider windows cover their experts uniformly; the one-to-eight-row case keeps its routing pattern
+            const int e = rows > 8 ? at % nexp : (r * 3 + j) % nexp;
+            ids[(size_t) at] = e * (NE / nexp);
+        }
     unsigned long long *d_tab, *ptr;
     int32_t *d_ids, *start, *ng, *dst, *tok;
     float *x, *out;
@@ -68,39 +87,47 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&scr, K::native_expert_scratch_bytes(L, pairs)));
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-    auto pass = [&]() {
+    auto pass = [&](int64_t gy) {
         K::native_quantize_q8_1(x, xq, LT, rows, s);
         for (int l = 0; l < NL; ++l) {
             K::moe_plan(d_ids, rows, KU, NE, d_tab + (size_t) l * NE, ptr + (size_t) l * pairs, start + (size_t) l * (pairs + 2),
                         ng + l, dst + (size_t) l * pairs, tok + (size_t) l * pairs, s);
             K::native_expert_grouped(L, ptr + (size_t) l * pairs, start + (size_t) l * (pairs + 2), ng + l,
                                      dst + (size_t) l * pairs, tok + (size_t) l * pairs, nexp, pairs, xq, scr,
-                                     out + (size_t) l * pairs * LT, s);
+                                     out + (size_t) l * pairs * LT, s, gy);
         }
     };
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-    pass();
-    CK(cudaStreamEndCapture(s, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    CK(cudaGraphLaunch(ge, s));
-    CK(cudaStreamSynchronize(s));
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventRecord(e0, s);
-    for (int i = 0; i < iters; ++i) cudaGraphLaunch(ge, s);
-    cudaEventRecord(e1, s);
-    CK(cudaStreamSynchronize(s));
-    float ms = 0;
-    cudaEventElapsedTime(&ms, e0, e1);
-    std::vector<uint32_t> ho((size_t) NL * pairs * LT);
-    CK(cudaMemcpy(ho.data(), out, ho.size() * 4, cudaMemcpyDeviceToHost));
-    uint64_t hash = 1469598103934665603ull;
-    for (uint32_t v : ho) hash = (hash ^ v) * 1099511628211ull;
-    const double us = 1000.0 * ms / iters / NL, mb = (double) nexp * L.bytes / 1e6;
-    std::printf("rows %d: %.2f us a layer (%d experts, %.1f MB: %.0f GB/s), outputs fnv %016llx\n", rows, us, nexp, mb,
-                mb * 1e3 / us, (unsigned long long) hash);
+    for (const int64_t gy : gys) {
+        cudaGraph_t g;
+        cudaGraphExec_t ge;
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        pass(gy);
+        CK(cudaStreamEndCapture(s, &g));
+        CK(cudaGraphInstantiate(&ge, g, 0));
+        CK(cudaGraphLaunch(ge, s));
+        CK(cudaStreamSynchronize(s));
+        std::vector<int32_t> hng((size_t) NL);
+        CK(cudaMemcpy(hng.data(), ng, hng.size() * 4, cudaMemcpyDeviceToHost));
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventRecord(e0, s);
+        for (int i = 0; i < iters; ++i) cudaGraphLaunch(ge, s);
+        cudaEventRecord(e1, s);
+        CK(cudaStreamSynchronize(s));
+        float ms = 0;
+        cudaEventElapsedTime(&ms, e0, e1);
+        std::vector<uint32_t> ho((size_t) NL * pairs * LT);
+        CK(cudaMemcpy(ho.data(), out, ho.size() * 4, cudaMemcpyDeviceToHost));
+        uint64_t hash = 1469598103934665603ull;
+        for (uint32_t v : ho) hash = (hash ^ v) * 1099511628211ull;
+        const double us = 1000.0 * ms / iters / NL, mb = (double) nexp * L.bytes / 1e6;
+        std::printf("rows %d gy %lld groups %d: %.2f us a layer (%d experts, %.1f MB: %.0f GB/s), outputs fnv %016llx\n",
+                    rows, (long long) gy, hng[0], us, nexp, mb, mb * 1e3 / us, (unsigned long long) hash);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaGraphExecDestroy(ge);
+        cudaGraphDestroy(g);
+    }
     return 0;
 }

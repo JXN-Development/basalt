@@ -3,7 +3,8 @@
 //
 //   native_mmvq 46 / 30   every output against the double-precision sum of the exact weight values times the exact Q8_1
 //                         values the GPU quantized (tolerance: fp32 accumulation, 2^-20 of the sum of magnitudes); every
-//                         column of a T-column call bitwise equal to its single-column call, T from 1 to 40
+//                         column of a T-column call bitwise equal to its single-column call, T from 1 to 128 as the
+//                         case sizes allow
 //   prefill::mmq 46       MMQ's MXFP8 product (prefill/moe_mxfp8.hpp's GEMM) against the double-precision sum over the
 //                         activation planes the GPU wrote, decoded (bound: one fp32 rounding per 128-value K step); quantize's row map; the clamped SwiGLU's planes
 //                         against the SwiGLU of the rows, within E4M3's rounding
@@ -216,7 +217,7 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
                   max_cols, worst_abs, worst);
     check(worst < std::ldexp(1.0, -20), what);
     bool same = true;
-    for (int T : {2, 3, 6, 8, 9, 16, 17, 31, 33, 40}) {
+    for (int T : {2, 3, 6, 8, 9, 16, 17, 31, 33, 40, 64, 128}) {
         if (T > max_cols) continue;
         native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s);
         const std::vector<float> y = host(d_y, (size_t) n_out * T);
@@ -255,6 +256,68 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     cudaFree(d_q);
     cudaFree(d_y);
     cudaFree(d_y1);
+    cudaStreamDestroy(s);
+}
+
+// A large-row count or wide-row case: T columns bitwise against 8-column calls, and sampled rows against the exact
+// double-precision sum over the decoded weights and Q8_1 activations.
+void wide_path_case(int n_out, int n_in, int T) {
+    const Matrix m = make_matrix(46, n_out, n_in, 101 + n_out);
+    std::mt19937 rng(7 + n_in + n_out);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) T * n_in);
+    for (float& f : x) f = nd(rng);
+    uint8_t* d_w = dev(m.bytes);
+    float* d_x = dev(x);
+    const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    void* d_q = nullptr;
+    ck(cudaMalloc(&d_q, qrow * (size_t) T), "malloc wide q");
+    float *d_y = nullptr, *d_ref = nullptr;
+    const size_t ybytes = sizeof(float) * (size_t) n_out * (size_t) T;
+    ck(cudaMalloc(&d_y, ybytes), "malloc wide y");
+    ck(cudaMalloc(&d_ref, ybytes), "malloc wide ref");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "wide stream");
+    native_quantize_q8_1(d_x, d_q, n_in, T, s);
+    ck(cudaStreamSynchronize(s), "wide quantize");
+    for (int c0 = 0; c0 < T; c0 += 8) {
+        const int nc = T - c0 < 8 ? T - c0 : 8;
+        native_mmvq(46, d_w, (const uint8_t*) d_q + (size_t) c0 * qrow, d_ref + (size_t) c0 * n_out, n_in, n_out, nc, s);
+    }
+    native_mmvq(46, d_w, d_q, d_y, n_in, n_out, T, s);
+    const std::vector<float> y = host(d_y, (size_t) n_out * T);
+    const std::vector<float> ref = host(d_ref, (size_t) n_out * T);
+    bool same = std::memcmp(y.data(), ref.data(), ybytes) == 0;
+    const std::vector<uint8_t> q = host((const uint8_t*) d_q, qrow * (size_t) T);
+    std::vector<double> xv((size_t) T * n_in);
+    for (int c = 0; c < T; ++c)
+        for (int b = 0; b < n_in / 32; ++b) {
+            const uint8_t* blk = q.data() + (size_t) c * qrow + (size_t) b * 36;
+            const double d = half_lo(blk);
+            for (int k = 0; k < 32; ++k) xv[(size_t) c * n_in + 32 * b + k] = d * (int8_t) blk[4 + k];
+        }
+    double worst = 0.0;
+    const int rows_step = std::max(1, n_out / 17), cols_step = std::max(1, T / 4);
+    for (int c = 0; c < T; c += cols_step)
+        for (int r = 0; r < n_out; r += rows_step) {
+            double sum = 0.0, mag = 0.0;
+            for (int k = 0; k < n_in; ++k) {
+                const double p = m.v[(size_t) r * n_in + k] * xv[(size_t) c * n_in + k];
+                sum += p;
+                mag += std::fabs(p);
+            }
+            const float got = y[(size_t) c * n_out + r];
+            worst = std::max(worst, std::isfinite(got) ? std::fabs((double) got - sum) / std::max(mag, 1e-30) : 1e9);
+        }
+    char what[192];
+    std::snprintf(what, sizeof what, "MXFP8 [%d x %d] T=%d wide: bitwise vs 8-column calls, sampled rel %.2e", n_out, n_in,
+                  T, worst);
+    check(same && worst < std::ldexp(1.0, -20), what);
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(d_q);
+    cudaFree(d_y);
+    cudaFree(d_ref);
     cudaStreamDestroy(s);
 }
 
@@ -790,6 +853,10 @@ int main(int argc, char** argv) {
         native_case(make_matrix(46, 4608, 3072, 18), 1, true);
         native_case(make_matrix(46, 12288, 3072, 19), 1, true);
     }
+    native_case(make_matrix(46, 4096, 128, 20), 128, false);    // wide T through 128, multiple column tiles
+    native_case(make_matrix(46, 512, 768, 21), 64, false);       // wide T at 64 columns
+    wide_path_case(3072, 3072, 128);                              // Mistral 5 projection width
+    wide_path_case(262144, 128, 128);                             // head row count, 64/128 rows
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
     mmq_case(1280, 5120, 300, false);
     mmq_case(512, 2304, 77, false);

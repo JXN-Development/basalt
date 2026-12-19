@@ -1,8 +1,8 @@
-// tests/kernels/m5_mx_bench.cu - Mistral 5 Nano's dense MXFP8 GEMVs at decode (native_mxfp8_mmvq, one column): each shape
-// over enough distinct copies to stay L2-cold, replayed as one graph; the time a call, the weights' GB/s and an FNV hash
-// of the outputs (the bits two builds must share).
+// tests/kernels/m5_mx_bench.cu - Mistral 5 Nano's dense MXFP8 GEMVs at decode (native_mxfp8_mmvq): each shape over
+// distinct copies to stay L2-cold, replayed as one graph; the time a call, the weights' GB/s and an FNV hash of the
+// outputs (the bits two builds must share), for one column and for wide window row counts.
 //
-//     build/m5_mx_bench [iters] [n_out n_in ...]   (default: the decode's shapes)
+//     build/m5_mx_bench [iters] [--rows a,b,...] [n_out n_in ...]   (default rows 1,16,32,64,128; default shapes below)
 #include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <utility>
 #include <vector>
@@ -31,12 +32,35 @@ __global__ void read_kernel(const uint4* __restrict__ p, size_t n, unsigned* __r
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 20;
+    int iters = 20;
+    std::vector<int> rows_list;
     std::vector<std::pair<int, int>> shapes;
-    for (int i = 2; i + 1 < argc; i += 2) shapes.push_back({std::atoi(argv[i]), std::atoi(argv[i + 1])});
-    if (shapes.empty())   // gdp in, the 3072-row outs (K 4096, 3072, 12288), shared up, dense up, qkv, idx_q
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "--rows") == 0 && i + 1 < argc) {
+            const char* p = argv[++i];
+            while (*p) {
+                char* end = nullptr;
+                const long v = std::strtol(p, &end, 10);
+                if (end == p) break;
+                if (v > 0) rows_list.push_back((int) v);
+                p = *end == ',' ? end + 1 : end;
+            }
+        } else if (i + 1 < argc) {
+            if (i == 1) iters = std::atoi(a);
+            else {
+                shapes.push_back({std::atoi(a), std::atoi(argv[i + 1])});
+                ++i;
+            }
+        } else if (i == 1) {
+            iters = std::atoi(a);
+        }
+    }
+    if (rows_list.empty()) rows_list = {1, 16, 32, 64, 128};
+    if (shapes.empty())   // gdp in, the 3072-row outs (K 4096, 3072, 12288), shared up, dense up, qkv, idx_q, head
         shapes = {{18432, 3072}, {3072, 4096}, {3072, 3072}, {3072, 12288}, {4096, 3072}, {12288, 3072}, {4608, 3072},
-                  {512, 3072}};
+                  {512, 3072}, {262144, 3072}};
+    const int max_rows = *std::max_element(rows_list.begin(), rows_list.end());
     {
         const size_t bytes = (size_t) 1 << 30;
         uint4* p = nullptr;
@@ -74,45 +98,50 @@ int main(int argc, char** argv) {
                 hw[i] = i % 132 < 4 ? (uint8_t) (118 + rng() % 12) : (uint8_t) (rng() & 0xF6);
             CK(cudaMemcpy(dw + wb * c, hw.data(), wb, cudaMemcpyHostToDevice));
         }
-        std::vector<float> hx(n_in);
+        std::vector<float> hx((size_t) max_rows * n_in);
         std::normal_distribution<float> nd(0.f, 1.f);
         for (float& v : hx) v = nd(rng);
         float *dx = nullptr, *dy = nullptr;
         void* dq = nullptr;
-        CK(cudaMalloc(&dx, n_in * 4));
-        CK(cudaMalloc(&dq, (size_t) n_in / 32 * 36));
-        CK(cudaMalloc(&dy, (size_t) n_out * 4 * copies));
-        CK(cudaMemcpy(dx, hx.data(), n_in * 4, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&dx, hx.size() * 4));
+        CK(cudaMalloc(&dq, (size_t) max_rows * (n_in / 32) * 36));
+        CK(cudaMalloc(&dy, (size_t) copies * n_out * max_rows * 4));
+        CK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
         cudaStream_t s;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-        K::native_quantize_q8_1(dx, dq, n_in, 1, s);
+        K::native_quantize_q8_1(dx, dq, n_in, max_rows, s);
         CK(cudaStreamSynchronize(s));
-        cudaGraph_t g;
-        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
-        for (int c = 0; c < copies; ++c) K::native_mxfp8_mmvq(dw + wb * c, dq, dy + (size_t) n_out * c, n_in, n_out, 1, s);
-        CK(cudaStreamEndCapture(s, &g));
-        cudaGraphExec_t ge;
-        CK(cudaGraphInstantiate(&ge, g, 0));
-        CK(cudaGraphLaunch(ge, s));
-        CK(cudaStreamSynchronize(s));
-        cudaEvent_t a, b;
-        cudaEventCreate(&a);
-        cudaEventCreate(&b);
-        cudaEventRecord(a, s);
-        for (int i = 0; i < iters; ++i) cudaGraphLaunch(ge, s);
-        cudaEventRecord(b, s);
-        CK(cudaEventSynchronize(b));
-        float ms = 0.f;
-        cudaEventElapsedTime(&ms, a, b);
-        const double us = ms * 1e3 / ((double) iters * copies);
-        std::vector<uint32_t> hy((size_t) n_out * copies);
-        CK(cudaMemcpy(hy.data(), dy, hy.size() * 4, cudaMemcpyDeviceToHost));
-        uint64_t hash = 1469598103934665603ull;
-        for (uint32_t v : hy) hash = (hash ^ v) * 1099511628211ull;
-        std::printf("[%6d x %5d] %8.2f us a call  %7.1f GB/s  (%d copies)  fnv %016llx\n", n_out, n_in, us, wb / us / 1e3,
-                    copies, (unsigned long long) hash);
-        cudaGraphExecDestroy(ge);
-        cudaGraphDestroy(g);
+        for (const int rows : rows_list) {
+            cudaGraph_t g;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+            for (int c = 0; c < copies; ++c)
+                K::native_mxfp8_mmvq(dw + wb * c, dq, dy + (size_t) c * n_out * rows, n_in, n_out, rows, s);
+            CK(cudaStreamEndCapture(s, &g));
+            cudaGraphExec_t ge;
+            CK(cudaGraphInstantiate(&ge, g, 0));
+            CK(cudaGraphLaunch(ge, s));
+            CK(cudaStreamSynchronize(s));
+            cudaEvent_t a, b;
+            cudaEventCreate(&a);
+            cudaEventCreate(&b);
+            cudaEventRecord(a, s);
+            for (int i = 0; i < iters; ++i) cudaGraphLaunch(ge, s);
+            cudaEventRecord(b, s);
+            CK(cudaEventSynchronize(b));
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, a, b);
+            const double us = ms * 1e3 / ((double) iters * copies);
+            std::vector<uint32_t> hy((size_t) n_out * rows * copies);
+            CK(cudaMemcpy(hy.data(), dy, hy.size() * 4, cudaMemcpyDeviceToHost));
+            uint64_t hash = 1469598103934665603ull;
+            for (uint32_t v : hy) hash = (hash ^ v) * 1099511628211ull;
+            std::printf("[%6d x %5d] rows %3d  %8.2f us a call  %7.1f GB/s  (%d copies)  fnv %016llx\n", n_out, n_in,
+                        rows, us, wb / us / 1e3, copies, (unsigned long long) hash);
+            cudaEventDestroy(a);
+            cudaEventDestroy(b);
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+        }
         cudaStreamDestroy(s);
         cudaFree(dw); cudaFree(dx); cudaFree(dq); cudaFree(dy);
     }

@@ -107,8 +107,8 @@ int check_gateless(cudaStream_t s) {
         cudaMalloc(&dxq, (size_t) NT * GH / 32 * 36);
         cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(NT, GF));
         cudaMalloc((void**) &dout, (size_t) NT * GH * 4);
-        cudaMalloc((void**) &dptr, 8);
-        cudaMalloc((void**) &dstart, 8);
+        cudaMalloc((void**) &dptr, (size_t) NT * 8);
+        cudaMalloc((void**) &dstart, (size_t) (NT + 1) * 4);
         cudaMalloc((void**) &dn, 4);
         cudaMalloc((void**) &ddst, NT * 4);
         cudaMalloc((void**) &dtok, NT * 4);
@@ -148,6 +148,35 @@ int check_gateless(cudaStream_t s) {
         cudaStreamSynchronize(s);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 100;
         std::printf("bench gateless mxfp4 expert 768x4096, one token: %.1f us (%.0f GB/s)\n", us, blob.size() / us / 1e3);
+        // Two groups over the same blob (entries 0-1, then entry 2), at every grid stride and with the dependent
+        // chain off: each output must match the one-group run bit for bit.
+        {
+            const unsigned long long p2[2] = {p, p};
+            const int32_t st2[NT + 1] = {0, 2, NT};
+            const int32_t dst2[NT] = {0, 1, 2}, tok2[NT] = {0, 1, 2}, two = 2;
+            cudaMemcpy(dptr, p2, 2 * 8, cudaMemcpyHostToDevice);
+            cudaMemcpy(dstart, st2, (NT + 1) * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dn, &two, 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddst, dst2, NT * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dtok, tok2, NT * 4, cudaMemcpyHostToDevice);
+            bool stride_same = true;
+            const bool dep_prev = basalt::kernels::native_grouped_set_dependents(true);
+            for (const bool dep : {true, false}) {
+                basalt::kernels::native_grouped_set_dependents(dep);
+                for (const int64_t gy : {0, 1, 2, 3}) {
+                    cudaMemset(dout, 0xFF, (size_t) NT * GH * 4);
+                    basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 2, NT, dxq, dscr, dout, s, gy);
+                    cudaStreamSynchronize(s);
+                    std::vector<float> got((size_t) NT * GH);
+                    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+                    stride_same = stride_same && std::memcmp(got.data(), got_g.data(), got.size() * 4) == 0;
+                }
+            }
+            basalt::kernels::native_grouped_set_dependents(dep_prev);
+            std::printf("gateless mxfp4 gpu: two groups, grid strides 0/1/2/3, dependents on/off: %s\n",
+                        stride_same ? "bitwise equal" : "MISMATCH");
+            if (!stride_same || cudaGetLastError() != cudaSuccess) ++failures;
+        }
         for (void* q : {dblob, dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok})
             cudaFree(q);
     }
