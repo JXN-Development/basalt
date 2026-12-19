@@ -58,12 +58,14 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) !ex->off_card() << 63) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t shape = ((uint64_t) !ex->off_card() << 63) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) |
+                                   (uint64_t) rows;
+            const uint64_t key = shape | ((uint64_t) gs_swapped_ << 62);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (basalt::model::batch_capture_held().load(std::memory_order_relaxed) ||
-                       direct_.insert(key).second || nocapture_.count(key) != 0) {   // no capture beside a prompt read
+                       direct_.insert(key).second || nocapture_.count(shape) != 0) {   // no capture beside a prompt read
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
@@ -80,7 +82,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     (void) cudaGetLastError();
                     err.clear();
                     graphs_.clear();
-                    nocapture_.insert(key);
+                    nocapture_.insert(shape);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
                     ok = true;
@@ -190,9 +192,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         const int layer_slot = state == kMtpState ? g_.sdsa_layers() : state;
         kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_,
                  b.row_kv + (size_t) layer_slot * kBatchCap);
-        if (!keys_only)
-            idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, stream_,
-                        b.row_idx + (size_t) layer_slot * kBatchCap);
+        idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, stream_,
+                    b.row_idx + (size_t) layer_slot * kBatchCap);
     }
 }
 
@@ -227,10 +228,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
         // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
         const int layer_slot = state == kMtpState ? g_.sdsa_layers() : state;
+        // Batch windows know each segment's exact last key position; the drafter's chain rows keep the bucket bound.
+        const auto seg_keys = [&](const Seg& sg) -> int64_t {
+            return state == kMtpState ? sg.keys : sg.pos + sg.rows;
+        };
         int64_t most = 1;
         int max_seg_rows = 0;
         for (const Seg& sg : segs_) {
-            most = std::max(most, sg.keys);
+            most = std::max(most, seg_keys(sg));
             max_seg_rows = std::max(max_seg_rows, sg.rows);
         }
         BatchScratch& b = m_.batch();
@@ -244,9 +249,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         } else {
             for (const Seg& sg : segs_) {
                 const SdsaCache& sc = seg_cache(sg, state);
+                const int64_t kb = seg_keys(sg);
                 idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H,
-                           g_.top_k, sc, sg.keys, w.scores, sg.keys, stream_);
-                idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k,
+                           g_.top_k, sc, kb, w.scores, kb, stream_);
+                idx_topk(w.scores, kb, pos + sg.row0, sg.rows, g_.top_k, kb, w.sel + (size_t) sg.row0 * g_.top_k,
                          w.top_scr, stream_);
             }
         }

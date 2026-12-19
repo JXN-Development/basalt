@@ -80,6 +80,7 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    bool synced = false;   // the batch's one sync already ran (draft_batch_wait)
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
@@ -176,6 +177,9 @@ public:
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
+    model::Result draft_batch_wait(model::ModelSession* const* peers, int count) override;
+    /// The kept rows of the windows: the sessions' DeltaProduct and MTP caches move on by them here.
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -219,7 +223,7 @@ private:
         int64_t pos, keys;
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
-    void stage_row_kv(int slot, bool mtp);
+    void stage_row_kv(int slot, bool mtp, int active_rows);
     /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
     /// the window kernels at any count, each row bitwise what it is alone).
     bool prompt_rows(int rows) const { return rows > kRows && segs_.empty(); }
@@ -229,6 +233,10 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
+    /// The last window's first `kept` rows into its session's state (`win_pos_` moves on by them).
+    bool commit_kept(int kept, std::string& err);
+    /// The batch sessions' kept rows in shared passes where the model shares buffers.
+    bool commit_kept_batch(Session* const* ss, const int* kept, int n, std::string& err);
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
@@ -267,6 +275,8 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    /// The MTP caches of the rows staged in w.io (`w.io[0..rows)` tokens, `w.io[w.R..)` positions), with h in w.xa.
+    bool mtp_history_rows(Work& w, int rows, int state, std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
@@ -293,7 +303,8 @@ private:
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
-    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
+    bool gs_swapped_ = false;   // gs_ and gs_win_ are exchanged: a solo window graph keys on it
+    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape and gs_ parity: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [kRows][V]

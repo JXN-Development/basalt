@@ -24,6 +24,47 @@ inline int drafts_ahead(int T, int most) {
     return std::clamp(std::max(T, 2), 1, most - 1);
 }
 
+/// The rounds between a DraftCost-shaped slot's probe turns; slots are staggered across the rounds so a cold or pruned
+/// slot asks for a probe every kDraftProbeEvery rounds and the rest of the rounds stay bounded.
+constexpr int kDraftProbeEvery = 8;
+
+/// Whether `slot`'s probe turn falls in `round`: each slot gets one turn every `every` rounds, its phase by slot index.
+inline bool draft_probe_turn(int64_t round, int slot, int every = kDraftProbeEvery) {
+    if (every <= 0) return false;
+    const int64_t r = ((round % every) + every) % every;
+    const int64_t s = ((slot % every) + every) % every;
+    return (r + s) % every == 0;
+}
+
+/// The drafts to ask for next after a DraftCost-shaped slot's window. A slot planned for two or more rows asks for at
+/// most `planned - 1` drafts on steady rounds (the draft rows that window verifies); a one-row plan or cold slot keeps
+/// one seed draft each round, and on its probe turn every slot may ask up to its existing request so the chain can
+/// re-measure and grow back to wider shares. A finished slot asks for none; planned == 0 leaves a non-DraftCost request
+/// unchanged; `probed` reports a probe that granted more drafts than its steady bound.
+inline int bounded_draft_want(int want, int planned, int T, int n_dr, int max_window, bool fin, int64_t round, int slot,
+                              bool* probed = nullptr) {
+    (void) T;
+    if (probed) *probed = false;
+    if (fin || max_window <= 1) return 0;
+    if (planned <= 0) return want;
+    const int capped = std::min(std::max(0, want), max_window - 1);
+    const bool turn = draft_probe_turn(round, slot);
+    if (planned <= 1 || n_dr == 0) {
+        if (turn) {
+            const int out = std::max(1, capped);
+            if (probed && out > 1) *probed = true;
+            return out;
+        }
+        return 1;
+    }
+    const int steady = std::min(capped, planned - 1);
+    if (turn) {
+        if (probed && capped > steady) *probed = true;
+        return capped;
+    }
+    return steady;
+}
+
 /// The most rows each active slot's window may take in a batch of `cap` rows. joint[i][k] is the chance slot i's drafts
 /// 0..k are all kept. With no more slots than rows, one pass serves them all: each slot takes one row, then each further
 /// row goes to the slot whose next draft is likeliest kept (the earlier slot on a tie), and rows no draft wants go round
@@ -433,6 +474,12 @@ public:
         draft_ms_ = nd_ == 0 ? ms : draft_ms_ + 0.1 * (ms - draft_ms_);
         ++nd_;
     }
+    /// A round generated `generated` drafts for its slots' windows and verified `verified` drafts.
+    void observe_drafts(int generated, int verified) {
+        generated_ += std::max(0, generated);
+        verified_ += std::max(0, verified);
+        ++draft_rounds_;
+    }
     bool ready() const { return ok_; }
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
@@ -466,9 +513,11 @@ public:
         return out;
     }
     std::string describe() const {
-        char b[160];
-        std::snprintf(b, sizeof b, "t(R) = %.3f + %.4f R + %.4f U(R) ms, drafter %.3f ms (%s, %lld windows)", p_[0], p_[1], p_[2],
-                      draft_ms_, ok_ ? "fitted" : "calibrating", (long long) n_);
+        char b[256];
+        const double rounds = draft_rounds_ > 0 ? (double) draft_rounds_ : 1.0;
+        std::snprintf(b, sizeof b, "t(R) = %.3f + %.4f R + %.4f U(R) ms, drafter %.3f ms (%s, %lld windows); "
+                      "drafts/round %.2f generated, %.2f verified", p_[0], p_[1], p_[2], draft_ms_,
+                      ok_ ? "fitted" : "calibrating", (long long) n_, (double) generated_ / rounds, (double) verified_ / rounds);
         return b;
     }
 private:
@@ -508,7 +557,7 @@ private:
     int e_ = 0, k_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
-    int64_t n_ = 0, nd_ = 0, rounds_ = 0;
+    int64_t n_ = 0, nd_ = 0, rounds_ = 0, generated_ = 0, verified_ = 0, draft_rounds_ = 0;
     bool ok_ = false;
     uint32_t seed_ = 12345u;
 };

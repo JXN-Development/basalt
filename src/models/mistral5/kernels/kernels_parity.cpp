@@ -400,7 +400,50 @@ void test_gdp() {
         same = same && host(d_go, (size_t) R * H * kGdpV) == host(d_go_ref, (size_t) R * H * kGdpV);
         std::printf("gdp segments in one launch: %s\n", same ? "each the bits of its own window" : "DIFFER");
         expect(same, "gdp_conv_prep_segs / gdp_scan_segs");
+        {   // gdp_scan_segs without output rows: the states are the same bits
+            float* sw_null[2] = {zeros<float>(S0.size()), zeros<float>(S0.size())};
+            for (int k = 0; k < 2; ++k) {
+                sg_h[k].state_win = sw_null[k];
+                own.push_back(sw_null[k]);
+            }
+            cudaMemcpy(d_sg, sg_h, sizeof sg_h, cudaMemcpyHostToDevice);
+            gdp_scan_segs(ABW, s, nullptr, d_sg, 2, GdpOff{}, nullptr);
+            bool same_null = true;
+            for (int k = 0; k < 2; ++k) same_null = same_null && host(sw_null[k], S0.size()) == host(refs[4 * k + 3], S0.size());
+            expect(same_null, "gdp_scan_segs: no output rows");
+        }
         own.insert(own.end(), {(void*) d_sg, (void*) d_abin, (void*) d_go, (void*) d_go_ref});
+        for (void* p : own) cudaFree(p);
+    }
+    {   // gdp_conv_commit_segs: each segment's rows the bits of its own commit
+        const int layers = 2, rows_k[2] = {R - 16, 5};
+        const int64_t in_stride = (int64_t) 24 * C;
+        const int64_t state_stride = (int64_t) (s.conv - 1) * C;
+        GdpSeg segs_h[2];
+        float *st_d[2] = {}, *ref_d[2] = {};
+        std::vector<void*> own;
+        for (int k = 0; k < 2; ++k) {
+            auto in_v = rnd((size_t) layers * (size_t) in_stride, -1, 1, 60 + k);
+            auto st_v = rnd((size_t) layers * (size_t) state_stride, -0.5f, 0.5f, 62 + k);
+            float* in_d = dev(in_v);
+            st_d[k] = dev(st_v);
+            ref_d[k] = dev(st_v);
+            segs_h[k] = GdpSeg{st_d[k], in_d, nullptr, nullptr, nullptr, nullptr, 0, rows_k[k]};
+            gdp_conv_commit(in_d, C, in_stride, ref_d[k], layers, rows_k[k], s, nullptr);
+            own.insert(own.end(), {(void*) in_d, (void*) st_d[k], (void*) ref_d[k]});
+        }
+        GdpSeg* d_segs = nullptr;
+        cudaMalloc((void**) &d_segs, sizeof segs_h);
+        cudaMemcpy(d_segs, segs_h, sizeof segs_h, cudaMemcpyHostToDevice);
+        gdp_conv_commit_segs(d_segs, 2, layers, in_stride, s, nullptr);
+        bool same = true;
+        for (int k = 0; k < 2; ++k) {
+            const size_t n = (size_t) layers * (size_t) state_stride;
+            same = same && host(st_d[k], n) == host(ref_d[k], n);
+        }
+        std::printf("gdp_conv_commit_segs: %s\n", same ? "each the bits of its own commit" : "DIFFER");
+        expect(same, "gdp_conv_commit_segs");
+        own.push_back((void*) d_segs);
         for (void* p : own) cudaFree(p);
     }
     gdp_prep(d_conv, d_ab, ABW, d_al, d_dt, R, s, nullptr);

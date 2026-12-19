@@ -13,6 +13,8 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <exception>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -403,8 +405,62 @@ int64_t Session::keys_of(int64_t last) const {
     return std::min<int64_t>(k, m_.context());
 }
 
-// The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
-// block's caches of the positions whose next token is now known.
+// The last window's first `kept` rows into the kept DeltaProduct states, and the MTP block's caches of the positions
+// whose next token is now known.
+bool Session::commit_kept(int kept, std::string& err) {
+    if (kept < 0 || kept > win_rows_) {
+        err = "position " + std::to_string((long long) (win_pos_ + kept)) + " is not reachable from the last window";
+        return false;
+    }
+    if (kept == 0) {   // the window was not kept: discard it and keep the state it started from
+        win_rows_ = 0;
+        return true;
+    }
+    const int n = kept;
+    const bool full = n == win_rows_;
+    try {
+        m_.experts()->settle_rows(win_row0_, n);
+        const GdpShape& gs = g_.gdp;
+        const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
+        const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+        if (full) {
+            cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        } else {
+            for (const BlockWeights& b : m_.blocks())
+                if (b.b.kind == Kind::Gdp)
+                    gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
+                             gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+        }
+        gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+        if (m_.mtp()) {
+            // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last.
+            // A settle on the beside prompt stream owns the prompt path's work, never the decode windows' shared solo work.
+            Work& w = stream_ == m_.prompt().beside_stream() ? m_.prompt().work() : w_;
+            const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
+            if (from < to) {
+                std::vector<int32_t> next;
+                for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
+                if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
+                    if (!mtp_history(w, from, 1, next.data(), h_last_, err)) return false;
+                    if (to - from > 1 && !mtp_history(w, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
+                } else {
+                    const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
+                    if (!mtp_history(w, from, (int) (to - from), next.data(), h, err)) return false;
+                }
+            }
+            cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice,
+                            stream_);
+            mtp_next_ = to;
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    win_pos_ += n;
+    win_rows_ = 0;
+    return true;
+}
+
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
@@ -426,46 +482,180 @@ bool Session::settle(int64_t pos, std::string& err) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
     }
-    if (kept == 0) {   // the window was not kept: discard it and keep the state it started from
-        win_rows_ = 0;
-        return true;
-    }
-    const int n = (int) kept;
-    m_.experts()->settle_rows(win_row0_, n);
-    const GdpShape& gs = g_.gdp;
-    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
-    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-    if (n == win_rows_) {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
-    } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
-    }
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
-    if (m_.mtp()) {
-        // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last.
-        // A settle on the beside prompt stream owns the prompt path's work, never the decode windows' shared solo work.
-        Work& w = stream_ == m_.prompt().beside_stream() ? m_.prompt().work() : w_;
-        const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
-        if (from < to) {
-            std::vector<int32_t> next;
-            for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
-            const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
-            if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
-                if (!mtp_history(w, from, 1, next.data(), h_last_, err)) return false;
-                if (to - from > 1 && !mtp_history(w, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w, from, (int) (to - from), next.data(), h, err)) {
-                return false;
+    return commit_kept((int) kept, err);
+}
+
+// The batch sessions' kept rows: MTP history in one pass on the shared scratch, one segmented scan per DeltaProduct
+// layer for the partial keeps, one convolution commit launch. Each session's own records and states stay its own.
+bool Session::commit_kept_batch(Session* const* ss, const int* kept, int n, std::string& err) {
+    struct Info {
+        Session* s = nullptr;
+        int kept = 0, hist_rows = 0, row0 = 0;
+        int64_t from = 0, to = 0;
+        bool full = false;
+    };
+    std::vector<Info> inf((size_t) n);
+    int total = 0, n_partial = 0, n_keep = 0;
+    for (int i = 0; i < n; ++i) {
+        Info& f = inf[(size_t) i];
+        f.s = ss[i];
+        f.kept = kept[i];
+        if (f.kept <= 0) continue;
+        f.full = f.kept == f.s->win_rows_;
+        if (!f.full) ++n_partial;
+        ++n_keep;
+        if (m_.mtp()) {
+            f.from = std::max(f.s->mtp_next_, f.s->win_pos_ - 1);
+            f.to = f.s->win_pos_ + f.kept - 1;
+            if (f.from < f.to) {
+                f.hist_rows = (int) (f.to - f.from);
+                if (total + f.hist_rows > m_.batch_rows()) {
+                    err = "the kept rows do not fit the batch scratch";
+                    return false;
+                }
+                f.row0 = total;
+                total += f.hist_rows;
             }
         }
-        cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-        mtp_next_ = to;
     }
-    win_pos_ = pos;
-    win_rows_ = 0;
+    if (n_keep > basalt::kernels::kWindowSegsMax) {
+        err = "more kept windows than a batch table holds";
+        return false;
+    }
+    for (int i = 0; i < n; ++i)
+        if (inf[(size_t) i].kept > 0) m_.experts()->settle_rows(inf[(size_t) i].s->win_row0_, inf[(size_t) i].kept);
+    if (n_keep == 0) {
+        for (int i = 0; i < n; ++i) ss[i]->win_rows_ = 0;
+        return true;
+    }
+    BatchScratch& b = m_.batch();
+    const auto fail_cuda = [&](std::string& e, const char* what) {
+        const cudaError_t ce = cudaGetLastError();
+        e = std::string(what) + ": " + cudaGetErrorString(ce);
+        segs_.clear();
+        return false;
+    };
+    segs_.clear();
+    const int slot = (int) (b.stage_n++ % kStage);
+    core::window_sync::host_sync(b.stage_ev[slot]);
+    const int E = g_.n_embd;
+    if (total > 0) {
+        int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
+        for (const Info& f : inf) {
+            if (f.hist_rows == 0) continue;
+            for (int r = 0; r < f.hist_rows; ++r) {
+                const int64_t at = f.from + r;
+                const int64_t ti = at + 1 - f.s->win_pos_;
+                if (ti < 0 || ti >= (int64_t) f.s->win_tok_.size()) {
+                    err = "the kept rows are not in the last window";
+                    segs_.clear();
+                    return false;
+                }
+                io[(size_t) f.row0 + r] = f.s->win_tok_[(size_t) ti];
+                io[(size_t) b.w.R + f.row0 + r] = (int32_t) at;
+            }
+            segs_.push_back({f.s, f.row0, f.hist_rows, f.from, 0});
+        }
+        if (cudaMemcpy2DAsync(b.w.io, (size_t) b.w.R * 4, io, (size_t) b.w.R * 4, (size_t) total * 4, 2,
+                              cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return fail_cuda(err, "staging the MTP history rows");
+        stage_row_kv(slot, true, total);
+    }
+    GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+    int gidx = 0;
+    for (int pass = 0; pass < 2; ++pass)
+        for (const Info& f : inf) {
+            if (f.kept <= 0 || f.full != (pass == 1)) continue;
+            gs[gidx++] = GdpSeg{f.s->gconv_, f.s->rec_in_, f.s->rec_conv_, f.s->rec_ab_, f.s->gs_, f.s->gs_, 0, f.kept};
+        }
+    if (cudaMemcpyAsync(b.gseg, gs, (size_t) n_keep * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return fail_cuda(err, "staging the settle's segments");
+    cudaEventRecord(b.stage_ev[slot], stream_);
+    for (const Info& f : inf) {
+        if (f.hist_rows == 0) continue;
+        Session* s = f.s;
+        float* dst = b.w.xa + (size_t) f.row0 * E;
+        if (f.from == s->win_pos_ - 1) {
+            if (cudaMemcpyAsync(dst, s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+                return fail_cuda(err, "staging the MTP history state");
+            if (f.hist_rows > 1 &&
+                cudaMemcpyAsync(dst + E, s->tap_, (size_t) (f.hist_rows - 1) * E * 4, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+                return fail_cuda(err, "staging the MTP history state");
+        } else if (cudaMemcpyAsync(dst, s->tap_ + (size_t) (f.from - s->win_pos_) * E, (size_t) f.hist_rows * E * 4,
+                                   cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+            return fail_cuda(err, "staging the MTP history state");
+        }
+    }
+    try {
+        if (total > 0 && !mtp_history_rows(b.w, total, kMtpState, err)) {
+            segs_.clear();
+            return false;
+        }
+        if (n_partial > 0) {
+            const GdpShape& gsh = g_.gdp;
+            const int64_t cc = gsh.conv_cols(), abw = (int64_t) gsh.heads * (1 + gsh.n);
+            const size_t sf = (size_t) gsh.heads * kGdpV * kGdpK;
+            for (const BlockWeights& blk : m_.blocks())
+                if (blk.b.kind == Kind::Gdp) {
+                    const GdpOff off{0, (int64_t) blk.state * kRows * cc, (int64_t) blk.state * kRows * abw,
+                                     (int64_t) blk.state * sf};
+                    gdp_scan_segs(abw, gsh, nullptr, b.gseg, n_partial, off, stream_);
+                }
+        }
+        const GdpShape& gsh = g_.gdp;
+        gdp_conv_commit_segs(b.gseg, n_keep, g_.gdp_layers(), (int64_t) kRows * gsh.conv_cols(), gsh, stream_);
+        if (m_.mtp()) {
+            for (const Info& f : inf) {
+                if (f.kept <= 0) continue;
+                if (cudaMemcpyAsync(f.s->h_last_, f.s->tap_ + (size_t) (f.kept - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice,
+                                    stream_) != cudaSuccess)
+                    return fail_cuda(err, "updating the MTP state");
+                f.s->mtp_next_ = f.to;
+            }
+        }
+        if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
+            err = cudaGetErrorString(ce);
+            segs_.clear();
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        segs_.clear();
+        return false;
+    }
+    segs_.clear();
+    for (int i = 0; i < n; ++i) {
+        Session* s = ss[i];
+        if (kept[i] > 0) {
+            if (inf[(size_t) i].full) {
+                std::swap(s->gs_, s->gs_win_);
+                s->gs_swapped_ = !s->gs_swapped_;
+            }
+            s->win_pos_ += kept[i];
+        }
+        s->win_rows_ = 0;
+    }
     return true;
+}
+
+model::Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    if (n <= 0) return {};
+    std::vector<Session*> ss((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        Session* s = dynamic_cast<Session*>(sessions[i]);
+        if (!s || &s->m_ != &m_) return {model::Status::Error, "mistral5: the rows of a session of another model"};
+        if (kept[i] < 0 || (s->win_rows_ == 0 ? kept[i] != 0 : kept[i] > s->win_rows_))
+            return {model::Status::Error, "mistral5: a window does not hold the rows it keeps"};
+        ss[(size_t) i] = s;
+    }
+    std::string err;
+    if (n == 1 || m_.batch_rows() <= 0) {
+        for (int i = 0; i < n; ++i)
+            if (!ss[(size_t) i]->commit_kept(kept[i], err)) return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
+    if (!commit_kept_batch(ss.data(), kept, n, err)) return {model::Status::Error, "mistral5: " + err};
+    return {};
 }
 
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err) {

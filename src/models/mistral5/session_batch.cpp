@@ -62,11 +62,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
-    std::fill(io, io + 2 * b.w.R, 0);
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
-    cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
-    stage_row_kv(slot, false);
+    cudaMemcpy2DAsync(b.w.io, (size_t) b.w.R * 4, io, (size_t) b.w.R * 4, (size_t) v.w.rows * 4, 2, cudaMemcpyHostToDevice,
+                      stream_);
+    stage_row_kv(slot, false, v.w.rows);
     cudaEventRecord(b.stage_ev[slot], stream_);
     if (!check(err)) {
         segs_.clear();
@@ -77,8 +77,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 // The row tables of the segments (staging `slot`): every sparse attention layer's cache of each row, and with `mtp` the
-// MTP block's.
-void Session::stage_row_kv(int slot, bool mtp) {
+// MTP block's. Only the active rows [0, active_rows) of each layer are copied.
+void Session::stage_row_kv(int slot, bool mtp, int active_rows) {
     BatchScratch& b = m_.batch();
     const int L = g_.sdsa_layers() + 1;
     const uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
@@ -94,9 +94,14 @@ void Session::stage_row_kv(int slot, bool mtp) {
                     hi[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].idx;
                 }
         }
-    const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
-    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(b.row_idx + first, hi + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0;
+    const size_t height = mtp ? 1 : (size_t) (L - 1);
+    const size_t pitch = (size_t) kBatchCap * sizeof(void*);
+    if (active_rows > 0) {
+        const size_t width = (size_t) active_rows * sizeof(void*);
+        cudaMemcpy2DAsync(b.row_kv + first, pitch, h + first, pitch, width, height, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpy2DAsync(b.row_idx + first, pitch, hi + first, pitch, width, height, cudaMemcpyHostToDevice, stream_);
+    }
     SdsaSeg* ss = b.sseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) ss[i] = SdsaSeg{segs_[i].row0, segs_[i].rows};
     cudaMemcpyAsync(b.sseg, ss, segs_.size() * sizeof(SdsaSeg), cudaMemcpyHostToDevice, stream_);
@@ -123,7 +128,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     return check(err);
 }
 
-// Session i's rows back: its head rows' logits, its window's record (settled by its next call), its history.
+// Session i's rows back: its head rows' logits, its window's record (settled at decode_kept), its history.
 void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];

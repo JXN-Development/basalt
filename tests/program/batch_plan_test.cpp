@@ -285,6 +285,79 @@ int run_batch_plan_test() {
     check(drafts_ahead(1, 2) == 1 && drafts_ahead(1, 8) == 2 && drafts_ahead(5, 8) == 5 && drafts_ahead(10, 8) == 7,
           "drafts_ahead clamps to [max(T, 2), most - 1]");
 
+    {
+        using basalt::program::serve::bounded_draft_want;
+        using basalt::program::serve::draft_probe_turn;
+        using basalt::program::serve::kDraftProbeEvery;
+        constexpr int64_t kTurnRound = 0, kOffRound = 0;
+        constexpr int kTurnSlot = 0, kOffSlot = 1;
+        check(draft_probe_turn(kTurnRound, kTurnSlot) && !draft_probe_turn(kOffRound, kOffSlot) &&
+                  draft_probe_turn(1, kDraftProbeEvery - 1),
+              "draft_probe_turn: slots are staggered over the cadence");
+        check(!draft_probe_turn(0, 0, 0), "draft_probe_turn: a zero cadence never probes");
+        check(bounded_draft_want(3, 0, 4, 1, 4, false, kOffRound, kOffSlot) == 3,
+              "bounded_draft_want: a non-DraftCost request is unchanged");
+        check(bounded_draft_want(3, 2, 4, 1, 1, false, kOffRound, kOffSlot) == 0,
+              "bounded_draft_want: a non-drafting window asks for none");
+        bool steady_ok = true, probe_ok = true, fin_ok = true;
+        for (int planned = 1; planned <= 4; ++planned)
+            for (int T = 1; T <= 4; ++T) {
+                const int want = drafts_ahead(T, 4);
+                const int steady = planned <= 1 ? 1 : std::min({want, 3, planned - 1});
+                const int probe = std::min(want, 3);
+                steady_ok = steady_ok && bounded_draft_want(want, planned, T, 1, 4, false, kOffRound, kOffSlot) == steady;
+                probe_ok = probe_ok && bounded_draft_want(want, planned, T, 1, 4, false, kTurnRound, kTurnSlot) == probe;
+                fin_ok = fin_ok && bounded_draft_want(want, planned, T, 1, 4, true, kOffRound, kOffSlot) == 0 &&
+                         bounded_draft_want(want, planned, T, 1, 4, true, kTurnRound, kTurnSlot) == 0;
+            }
+        check(steady_ok, "bounded_draft_want: steady rounds keep one seed at planned 1 and planned-1 at planned 2..4");
+        check(probe_ok, "bounded_draft_want: probe rounds allow the existing request up to max_window-1");
+        check(fin_ok, "bounded_draft_want: finished slots never ask for drafts");
+        bool probe_flag = false;
+        check(bounded_draft_want(2, 1, 2, 1, 4, false, kOffRound, kOffSlot, &probe_flag) == 1 && !probe_flag,
+              "bounded_draft_want: planned one keeps one seed off its probe turn");
+        check(bounded_draft_want(2, 1, 2, 1, 4, false, kTurnRound, kTurnSlot, &probe_flag) == 2 && probe_flag,
+              "bounded_draft_want: planned one may ask full drafts on its probe turn");
+        probe_flag = false;
+        check(bounded_draft_want(2, 2, 2, 1, 4, false, kOffRound, kOffSlot, &probe_flag) == 1 && !probe_flag,
+              "bounded_draft_want: planned two asks one steady draft");
+        check(bounded_draft_want(2, 2, 2, 1, 4, false, kTurnRound, kTurnSlot, &probe_flag) == 2 && probe_flag,
+              "bounded_draft_want: planned two may ask two drafts on its probe turn");
+        probe_flag = false;
+        check(bounded_draft_want(3, 3, 3, 1, 4, false, kOffRound, kOffSlot) == 2,
+              "bounded_draft_want: planned three asks two steady drafts");
+        check(bounded_draft_want(3, 3, 3, 1, 4, false, kTurnRound, kTurnSlot, &probe_flag) == 3 && probe_flag,
+              "bounded_draft_want: planned three may ask three drafts on its probe turn");
+        probe_flag = false;
+        check(bounded_draft_want(3, 4, 4, 1, 4, false, kOffRound, kOffSlot) == 3 &&
+                  bounded_draft_want(3, 4, 4, 1, 4, false, kTurnRound, kTurnSlot, &probe_flag) == 3 && !probe_flag,
+              "bounded_draft_want: planned four asks three steady and on probe turns");
+        probe_flag = false;
+        check(bounded_draft_want(2, 1, 2, 0, 4, false, kOffRound, kOffSlot, &probe_flag) == 1 && !probe_flag &&
+                  bounded_draft_want(2, 1, 2, 0, 4, false, kTurnRound, kTurnSlot, &probe_flag) == 2 && probe_flag,
+              "bounded_draft_want: a cold slot seeds one draft off turn and its request on turn");
+        probe_flag = false;
+        check(bounded_draft_want(2, 3, 2, 0, 4, false, kOffRound, kOffSlot, &probe_flag) == 1 && !probe_flag &&
+                  bounded_draft_want(2, 3, 2, 0, 4, false, kTurnRound, kTurnSlot, &probe_flag) == 2 && probe_flag,
+              "bounded_draft_want: a cold slot follows the probe rule regardless of planned width");
+        probe_flag = false;
+        check(bounded_draft_want(0, 1, 1, 0, 4, false, kTurnRound, kTurnSlot, &probe_flag) == 1 && !probe_flag,
+              "bounded_draft_want: a probe with no request keeps one seed");
+        bool cadence = true, cooldown = true;
+        for (int slot = 0; slot < 16; ++slot) {
+            int64_t last = -1000, count = 0;
+            for (int64_t round = 0; round < 3 * kDraftProbeEvery; ++round)
+                if (draft_probe_turn(round, slot)) {
+                    if (last > -100) cooldown = cooldown && round - last >= kDraftProbeEvery;
+                    last = round;
+                    ++count;
+                }
+            cadence = cadence && count == 3;
+        }
+        check(cadence, "draft_probe_turn: every slot probes once per kDraftProbeEvery rounds");
+        check(cooldown, "draft_probe_turn: a slot waits kDraftProbeEvery rounds between probes");
+    }
+
     check(batch_shares({{0.9, 0.8, 0.7}}, 8) == Rows{8}, "one slot: its drafts' rows, then the rest of the cap");
     check(batch_shares({{0.9, 0.8, 0.7}, {0.3, 0.1}}, 8) == Rows{5, 3},
           "the likelier drafts take the rows first, then the leftover rows go round the slots");
@@ -584,6 +657,9 @@ int run_batch_plan_test() {
         }
         dc.observe_draft(4.0);
         check(dc.ready(), "DraftCost: calibrated after 40 windows across widths");
+        dc.observe_drafts(16, 12);
+        check(dc.describe().find("drafts/round 16.00 generated, 12.00 verified") != std::string::npos,
+              "DraftCost: describe reports generated and verified drafts per round");
         check(std::fabs(dc.predict(12) - true_ms(12)) / true_ms(12) < 0.05, "DraftCost: NNLS predicts window cost within 5%");
         // One high-confidence slot beside one low-confidence slot: high slot takes full 6-row window, low slot pruned to 1
         const Rows sh = dc.shares(asym, 6, 64);

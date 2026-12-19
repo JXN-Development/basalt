@@ -168,6 +168,7 @@ bool Runtime::drain_split_pipeline() {
     if (!job) return true;
     if (!job->res.ok()) {
         std::printf("ERR %s\n", job->res.message.c_str());
+        std::fflush(stdout);
         return false;
     }
     std::vector<int> kept;
@@ -175,14 +176,22 @@ bool Runtime::drain_split_pipeline() {
     kept.reserve(job->slots.size());
     for (size_t k = 0; k < job->slots.size(); ++k) {
         const int b = job->slots[k];
+        const int prior_n_dr = bs[(size_t) b].n_dr;
         job->wins[k].round0 = job->t0;
         job->wins[k].solo = job->n_act == 1;
-        if (!slot_window_accept(b, job->wins[k])) return false;
+        if (!slot_window_accept(b, job->wins[k])) {
+            std::fflush(stdout);
+            return false;
+        }
         kept.push_back(job->wins[k].kept);
         if (job->confident && job->wins[k].want > 0) job->wins[k].want = kSpecMax;
         else
             job->wins[k].want =
                 std::min(job->wins[k].want, std::min(job->per_slot_cap - 1, std::max(0, (job->spec_cap + job->share - 1) / job->share - 1)));
+        if (job->wins[k].planned > 0 && !job->wins[k].reading) {
+            job->wins[k].want = bounded_draft_want(job->wins[k].want, job->wins[k].planned, job->wins[k].T, prior_n_dr,
+                                                   slot_session(b).max_window(), job->wins[k].fin != nullptr, dc_rounds_, b);
+        }
         if (job->wins[k].want > 0) {
             const BSlot& sl = bs[(size_t) b];
             dp.ds.push_back(&slot_session(b));
@@ -193,6 +202,7 @@ bool Runtime::drain_split_pipeline() {
     }
     if (const basalt::model::Result r = job->ss[0]->decode_kept(job->ss.data(), kept.data(), (int) job->ss.size()); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
+        std::fflush(stdout);
         return false;
     }
     if (!dp.ds.empty()) {
@@ -200,13 +210,28 @@ bool Runtime::drain_split_pipeline() {
             dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
             std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);
             return false;
+        }
+        if (r.ok()) {
+            const Clock::time_point wait0 = Clock::now();
+            const basalt::model::Result w = dp.ds[0]->draft_batch_wait(dp.ds.data(), (int) dp.ds.size());
+            gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - wait0).count();
+            if (!w.ok()) {
+                std::printf("ERR %s\n", w.message.c_str());
+                std::fflush(stdout);
+                return false;
+            }
         }
         for (size_t k = 0; k < job->slots.size(); ++k) job->wins[k].drafting = r.ok() && job->wins[k].want > 0;
     }
     stats_lookups_end();
     for (size_t k = 0; k < job->slots.size(); ++k)
-        if (!slot_window_end(job->slots[k], job->wins[k])) return false;
+        if (!slot_window_end(job->slots[k], job->wins[k])) {
+            std::fflush(stdout);
+            return false;
+        }
+    std::fflush(stdout);
     return true;
 }
 
@@ -234,6 +259,7 @@ bool Runtime::batch_round() {
     } const round_out{*this};
     const auto failed = [&](const std::string& m) {
         std::printf("ERR %s\n", m.c_str());
+        std::fflush(stdout);
         return false;
     };
     const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
@@ -250,6 +276,7 @@ bool Runtime::batch_round() {
         spec_cap = cap;
         per_slot_cap = std::min(cap, slot_cap_by_n);
         wins.resize(slots_in.size());
+        for (SlotWin& w : wins) w.planned = 0;
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
@@ -266,6 +293,7 @@ bool Runtime::batch_round() {
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
+                wins[(size_t) i].planned = share[(size_t) i];
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
@@ -347,14 +375,22 @@ bool Runtime::batch_round() {
         kept.reserve(job.slots.size());
         for (size_t k = 0; k < job.slots.size(); ++k) {
             const int b = job.slots[k];
+            const int prior_n_dr = bs[(size_t) b].n_dr;
             job.wins[k].round0 = job.t0;
             job.wins[k].solo = job.n_act == 1;
-            if (!slot_window_accept(b, job.wins[k])) return false;
+            if (!slot_window_accept(b, job.wins[k])) {
+                std::fflush(stdout);
+                return false;
+            }
             kept.push_back(job.wins[k].kept);
             if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
             else
                 job.wins[k].want =
                     std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.share - 1) / job.share - 1)));
+            if (job.wins[k].planned > 0 && !job.wins[k].reading) {
+                job.wins[k].want = bounded_draft_want(job.wins[k].want, job.wins[k].planned, job.wins[k].T, prior_n_dr,
+                                                       slot_session(b).max_window(), job.wins[k].fin != nullptr, dc_rounds_, b);
+            }
             if (job.wins[k].want > 0) {
                 const BSlot& sl = bs[(size_t) b];
                 dp.ds.push_back(&slot_session(b));
@@ -376,10 +412,20 @@ bool Runtime::batch_round() {
                 dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
             for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(false);
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
+            if (r.ok()) {
+                const Clock::time_point wait0 = Clock::now();
+                const basalt::model::Result w = dp.ds[0]->draft_batch_wait(dp.ds.data(), (int) dp.ds.size());
+                gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - wait0).count();
+                if (!w.ok()) return failed(w.message);
+            }
             for (size_t k = 0; k < job.slots.size(); ++k) job.wins[k].drafting = r.ok() && job.wins[k].want > 0;
         }
         for (size_t k = 0; k < job.slots.size(); ++k)
-            if (!slot_window_end(job.slots[k], job.wins[k])) return false;
+            if (!slot_window_end(job.slots[k], job.wins[k])) {
+                std::fflush(stdout);
+                return false;
+            }
+        std::fflush(stdout);
         return true;
     };
 
@@ -527,6 +573,7 @@ bool Runtime::batch_round() {
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
         if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);
             return false;
         }
         for (const int b : act) {
@@ -554,14 +601,19 @@ bool Runtime::batch_round() {
                 w.parts = parts_diff(wp1, wp0);
                 gap_offload_ms += std::min(win_ms, std::max(0.0, w.parts.cpu_offload_ms));   // the offload inside gap_work_ms
             }
-            if (!slot_window_finish(b, w)) return false;
+            if (!slot_window_finish(b, w)) {
+                std::fflush(stdout);
+                return false;
+            }
             stats_lookups_end();
         }
+        std::fflush(stdout);
         return true;
     }
     const int n_act = (int) act.size();
     if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
+        std::fflush(stdout);
         return false;
     }
     const Clock::time_point round0 = Clock::now();
@@ -653,6 +705,8 @@ bool Runtime::batch_round() {
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0;
+    int round_drafts_generated = 0, round_drafts_verified = 0, round_drafts_probes = 0;
+    std::vector<int> prior_n_dr(act.size(), 0);
     const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
@@ -716,13 +770,20 @@ bool Runtime::batch_round() {
         std::vector<int64_t> dpos;
         std::vector<int> dn;
         for (const size_t i : group) {
+            prior_n_dr[i] = bs[(size_t) act[i]].n_dr;
             wins[i].round0 = t0;
             wins[i].tw0 = tw0;
             wins[i].tw1 = tw1;
             wins[i].solo = group.size() == 1;
-            if (!slot_window_accept(act[i], wins[i])) return false;
+            if (!slot_window_accept(act[i], wins[i])) {
+                std::fflush(stdout);
+                return false;
+            }
             kept.push_back(wins[i].kept);
-            if (!wins[i].reading) round_tokens += wins[i].kept;
+            if (!wins[i].reading) {
+                round_tokens += wins[i].kept;
+                round_drafts_verified += std::max(0, wins[i].T - 1);
+            }
             if (wins[i].fin != nullptr) ++round_fin;
         }
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
@@ -730,6 +791,7 @@ bool Runtime::batch_round() {
         const int n_next = std::max(1, n_act - round_fin);
         const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
                                        slot_session(act[0]).max_window()) - 1;
+        int group_most_ask = 0;
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
@@ -739,6 +801,13 @@ bool Runtime::batch_round() {
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
+            if (wins[i].planned > 0 && !wins[i].reading) {
+                bool probe = false;
+                wins[i].want = bounded_draft_want(wins[i].want, wins[i].planned, wins[i].T, prior_n_dr[i],
+                                                  slot_session(act[i]).max_window(), wins[i].fin != nullptr, dc_rounds_,
+                                                  act[i], &probe);
+                if (probe) ++round_drafts_probes;
+            }
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
@@ -746,9 +815,14 @@ bool Runtime::batch_round() {
                 dpos.push_back(sl.p);
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
                 // window) the most a window takes
-                dn.push_back(full_windows && draft_cost_on() ? slot_session(act[i]).max_window() - 1 : wins[i].want);
+                const int ask = full_windows && draft_cost_on() && wins[i].planned == 0
+                                    ? slot_session(act[i]).max_window() - 1
+                                    : wins[i].want;
+                dn.push_back(ask);
+                group_most_ask = std::max(group_most_ask, ask);
             }
         }
+        if (!ds.empty()) round_drafts_generated += group_most_ask * (int) ds.size();
         const Clock::time_point kept0 = Clock::now();
         if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
         gap_work_ms += ms_since(kept0);
@@ -766,18 +840,32 @@ bool Runtime::batch_round() {
             gap_work_ms += draft_ms;
             round_draft_ms += draft_ms;
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
+            if (r.ok()) {
+                const Clock::time_point wait0 = Clock::now();
+                const basalt::model::Result w = ds[0]->draft_batch_wait(ds.data(), (int) ds.size());
+                gap_work_ms += ms_since(wait0);
+                if (!w.ok()) return failed(w.message);
+            }
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
         stats_lookups_end();
         for (const size_t i : group)
-            if (!slot_window_end(act[i], wins[i])) return false;
+            if (!slot_window_end(act[i], wins[i])) {
+                std::fflush(stdout);
+                return false;
+            }
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
+    std::fflush(stdout);
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    if (dcost_on && n_act > 1) {
+        dcost.observe_drafts(round_drafts_generated, round_drafts_verified);
+        draft_log_round(round_drafts_generated, round_drafts_verified, round_drafts_probes);
+    }
     return true;
 }
 

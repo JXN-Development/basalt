@@ -39,6 +39,19 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     return check(err);
 }
 
+// The MTP caches of `rows` rows whose tokens and positions are staged in w.io and whose final states are in w.xa.
+bool Session::mtp_history_rows(Work& w, int rows, int state, std::string& err) {
+    if (rows <= 0) return true;
+    const MtpWeights& mt = *m_.mtp();
+    const int E = g_.n_embd;
+    embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
+    mtp_concat(w.xr, w.xa, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
+    mx8(w, mt.eh, w.proj, rows, w.xf);
+    bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
+    sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false, state);
+    return check(err);
+}
+
 // The chain of `n` drafts of `rows` slots, a row each (the segments segs_ name, launches only), on the batch window's scratch:
 // draft_chain's steps on the window kernels, each slot's attention on its own MTP cache.
 void Session::draft_rows(int rows, int n, int64_t keys) {
@@ -59,11 +72,22 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
         bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
+        moe_route(w, mt.moe, w.xr, rows, false);
+        cudaEventRecord(fork_ev_, stream_);
+        cudaStreamWaitEvent(side_, fork_ev_, 0);
+        std::swap(stream_, side_);
+        {
+            const bk::PdlScope pdl(true, true);
+            decode_own(w, mt.moe, rows);
+        }
+        std::swap(stream_, side_);
+        cudaEventRecord(join_ev_, side_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
         add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, rows, w.upd);
-        moe(w, mt.moe, w.xr, rows, false, w.routed);
+        cudaStreamWaitEvent(stream_, join_ev_, 0);
+        moe_finish(w, mt.moe, rows, false, w.routed);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
@@ -122,13 +146,16 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     std::string err;
     const auto fail = [&](const std::string& e) {
         segs_.clear();
-        for (Session* s : on) s->ds_.pending = 0;
+        for (Session* s : on) {
+            s->ds_.pending = 0;
+            s->ds_.synced = false;
+        }
         return model::Result{model::Status::Error, "mistral5: the drafter: " + e};
     };
     cudaMemcpyAsync(b.dr.io, b.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, stream_);
     const int slot = (int) (b.stage_n++ % kStage);   // the MTP caches' row table, staged as a window's
     core::window_sync::host_sync(b.stage_ev[slot]);
-    stage_row_kv(slot, true);
+    stage_row_kv(slot, true, rows);
     cudaEventRecord(b.stage_ev[slot], stream_);
     if (!m_.experts()->begin_window(stream_, err)) return fail(err);
     try {
@@ -146,6 +173,24 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                           (size_t) S * bk::kLogprobStride * 4, bk::kLogprobStride * 4, (size_t) d.pending, cudaMemcpyDeviceToHost,
                           stream_);
     }
+    return {};
+}
+
+model::Result Session::draft_batch_wait(model::ModelSession* const* peers, int count) {
+    if (count <= 1) return {};
+    bool pending = false;
+    for (int i = 0; i < count; ++i)
+        if (static_cast<Session*>(peers[i])->ds_.pending > 0) pending = true;
+    if (!pending) return {};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        for (int i = 0; i < count; ++i) {
+            Session* s = static_cast<Session*>(peers[i]);
+            s->ds_.pending = 0;
+            s->ds_.synced = false;
+        }
+        return model::Result{model::Status::Error, "mistral5: the drafter failed"};
+    }
+    for (int i = 0; i < count; ++i) static_cast<Session*>(peers[i])->ds_.synced = true;
     return {};
 }
 
@@ -194,6 +239,7 @@ void Session::draft_chain(int n, int64_t keys) {
 
 model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
+    ds_.synced = false;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
     if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
@@ -263,8 +309,15 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
-    if (ds_.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+    if (ds_.pending == 0) {
+        ds_.synced = false;
+        return {};
+    }
+    if (!ds_.synced && cudaStreamSynchronize(stream_) != cudaSuccess) {
+        ds_.synced = false;
+        return {model::Status::Error, "mistral5: the drafter failed"};
+    }
+    ds_.synced = false;
     std::string err;
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     n = std::min(ds_.pending, max_n);

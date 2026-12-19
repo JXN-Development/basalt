@@ -375,6 +375,9 @@ public:
             if (Result r = peers[i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
         return {};
     }
+    /// Waits for the drafts draft_batch launched (one sync per batch) before the sessions' draft_end reads them; the
+    /// default does nothing (a batched drafter that leaves its work running until draft_end overrides it).
+    virtual Result draft_batch_wait(ModelSession* const* peers, int count) { (void) peers; (void) count; return {}; }
     /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
     /// known yet).
     using DraftNeed = std::function<bool(const float* chance, int j, int n)>;

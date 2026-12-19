@@ -193,6 +193,24 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
 }
 
+// gdp_conv_commit over a batch of segments (blockIdx.z), layers (blockIdx.y), each segment its own rows.
+__global__ void gdp_conv_commit_segs_kernel(const GdpSeg* __restrict__ segs, int64_t in_stride, int64_t state_stride,
+                                            int cols, int taps) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    const GdpSeg sg = segs[blockIdx.z];
+    const int rows = sg.rows;
+    const float* src = sg.rec_in + (size_t) blockIdx.y * in_stride;
+    float* st = sg.conv_state + (size_t) blockIdx.y * state_stride;
+    float keep[8];
+    const int n = taps - 1;
+    for (int i = 0; i < n; ++i) {
+        const int t = rows - n + i;
+        keep[i] = t >= 0 ? src[(size_t) t * cols + c] : st[(size_t) (n + t) * cols + c];
+    }
+    for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
+}
+
 // A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
 // vector, 4 values a lane, the reduction order the scan's own norms had), the decay input to the decay and the step
 // inputs to their betas.
@@ -456,8 +474,8 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t 
                                                                         const GdpSeg* __restrict__ segs, GdpOff off) {
     bk::pdl_wait();
     const GdpSeg sg = segs[blockIdx.y];
-    scan_rows<N>(sg.rec_conv + off.rec, sg.rec_ab + off.ab, ld_ab, sg.state + off.state, sg.state_win + off.state, sg.rows,
-                 heads, out + (size_t) sg.row0 * heads * kGdpV);
+    float* o = out ? out + (size_t) sg.row0 * heads * kGdpV : nullptr;
+    scan_rows<N>(sg.rec_conv + off.rec, sg.rec_ab + off.ab, ld_ab, sg.state + off.state, sg.state_win + off.state, sg.rows, heads, o);
 }
 
 
@@ -783,6 +801,15 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
     gdp_conv_commit_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
         in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);
     check("gdp_conv_commit");
+}
+
+void gdp_conv_commit_segs(const GdpSeg* segs, int nseg, int layers, int64_t in_stride, const GdpShape& s, void* stream) {
+    if (nseg <= 0 || layers <= 0) return;
+    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_commit: 2 to 9 taps");
+    const int cols = s.conv_cols();
+    gdp_conv_commit_segs_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers, (unsigned) nseg), 256, 0,
+                                 (cudaStream_t) stream>>>(segs, in_stride, (int64_t) (s.conv - 1) * cols, cols, s.conv);
+    check("gdp_conv_commit_segs");
 }
 
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,

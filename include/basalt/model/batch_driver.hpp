@@ -86,12 +86,15 @@ public:
         if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
         const cudaStream_t st = batch_stream();
         // every session readies first (what each queues on its own stream runs side by side), then the shared scratch and
-        // the caches are the leader's stream's: whatever another session queued has run
+        // the caches are the leader's stream's: work queued on that stream is ordered with the window's; another
+        // session's stream must finish before the leader's launches read shared state
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve(reqs[i], err)) return {Status::Refused, who + ": " + err};
         for (int i = 1; i < n; ++i) {
+            const cudaStream_t si = ss[(size_t) i]->batch_stream();
+            if (si == st) continue;
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream()) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            if (cudaStreamSynchronize(si) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
         }
         std::vector<int> head((size_t) n, 0);
         for (int i = 0; i < n; ++i) {
@@ -222,9 +225,11 @@ public:
         const cudaStream_t st0 = batch_stream_stage0();
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve_stage0(reqs[i], err)) return {Status::Refused, who + ": " + err};
-        for (int i = 1; i < n; ++i)
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream_stage0()) != cudaSuccess)
-                return {Status::Error, who + ": a session's stream failed"};
+        for (int i = 1; i < n; ++i) {
+            const cudaStream_t si = ss[(size_t) i]->batch_stream_stage0();
+            if (si == st0) continue;
+            if (cudaStreamSynchronize(si) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+        }
         std::vector<int> head((size_t) n, 0);
         for (int i = 0; i < n; ++i) {
             const DecodeRequest& r = reqs[i];
@@ -264,9 +269,11 @@ public:
         } end{*this};
         for (int i = 0; i < n; ++i)
             if (!split_stage_.ss[(size_t) i]->batch_reserve_stage1(reqs[i], err)) return {Status::Refused, who + ": " + err};
-        for (int i = 1; i < n; ++i)
-            if (cudaStreamSynchronize(split_stage_.ss[(size_t) i]->batch_stream_stage1()) != cudaSuccess)
-                return {Status::Error, who + ": a session's stage-1 stream failed"};
+        for (int i = 1; i < n; ++i) {
+            const cudaStream_t si = split_stage_.ss[(size_t) i]->batch_stream_stage1();
+            if (si == st1) continue;
+            if (cudaStreamSynchronize(si) != cudaSuccess) return {Status::Error, who + ": a session's stage-1 stream failed"};
+        }
         const BatchView v1{split_stage_.w, split_stage_.ss.data(), reqs, split_stage_.head.data(), n, st1};
         if (!batch_forward_stage1(v1, err)) {
             cudaStreamSynchronize(st1);

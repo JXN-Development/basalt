@@ -38,10 +38,14 @@ struct SlotWin {
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
+    int planned = 0;          // rows the DraftCost plan gave this window (0: not shaped by DraftCost)
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
     bool have_parts = false;
     basalt::core::WindowParts parts{};
 };
+
+/// --draft-log: one line for a batch round's generated and verified drafts (no-op without the flag).
+void draft_log_round(int generated, int verified, int probes);
 
 }  // namespace basalt::program::serve

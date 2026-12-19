@@ -187,7 +187,7 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {
-    const float* conv_state = nullptr;   // the convolution histories
+    float* conv_state = nullptr;         // the convolution histories
     float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
     const float* state = nullptr;        // the kept states
     float* state_win = nullptr;          // the window's final states
@@ -206,8 +206,12 @@ struct SdsaSeg {
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
                         int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
                         void* stream);
-/// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
+/// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0
+/// (`out` may be null).
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
+/// gdp_conv_commit for a batch of segments: each segment's `rows` inputs at `rec_in + layer * in_stride` into its
+/// convolution states `conv_state + layer * (conv - 1) * conv_cols`.
+void gdp_conv_commit_segs(const GdpSeg* segs, int nseg, int layers, int64_t in_stride, const GdpShape& s, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
 /// apart. With `yq`, also y's q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of y).
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
