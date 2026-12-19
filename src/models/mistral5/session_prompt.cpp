@@ -146,6 +146,11 @@ bool Session::prefill_beside_begin(int rows) {
         std::string err;
         if (!m_.prompt().end(m_.stream(), err)) return false;
     }
+    // the admission session's prior work on the shared model stream lands before the worker starts beside it
+    if (cudaStreamSynchronize(m_.stream()) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
     if (!m_.prompt().begin_beside()) return false;
     const core::OnDevice on(m_.device());
     std::string err;
@@ -161,7 +166,7 @@ void Session::prefill_beside_end() {
 }
 
 void Session::end_prompt() {
-    if (m_.prompt_beside_in_use() || !prompt_ || prompt_->read_only()) return;
+    if (m_.prompt_beside_in_use() || !prompt_) return;
     std::string err;
     if (!prompt_->end(stream_, err)) basalt::log::warn("basalt mistral5", "the prompt path: %s", err.c_str());
 }
@@ -225,10 +230,6 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     } stream_guard{*this, stream_};
     if (beside) {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return {model::Status::Error, "mistral5: the session stream failed before the prompt"};
-        }
         stream_ = m_.prompt().beside_stream();
         stream_guard.active = true;
     }

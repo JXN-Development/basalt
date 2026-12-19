@@ -456,13 +456,17 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
         p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
 }
 
-void TierExperts::issue_copies() {
+void TierExperts::issue_copies(cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off || p.all_main || p.model->prompt_beside_in_use()) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
-    p.all_main = p.tier->all_on_main();
-    if (p.all_main) return;
+    if (p.tier->all_on_main()) {
+        // the card-slot addresses moved for the experts that landed: the table follows before the next window runs
+        if (std::string err; !p.place(stream, err)) p.fail(err);
+        return;
+    }
+    p.all_main = false;
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
 }
 
@@ -501,7 +505,12 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
         return true;
     }
     const bool ok = p.learn(err);
-    p.all_main = p.tier->all_on_main();
+    if (ok && p.tier->all_on_main()) {
+        if (!p.place(stream, err)) return false;
+        p.log_rows = 0;
+        return true;
+    }
+    p.all_main = false;
     return ok;
 }
 

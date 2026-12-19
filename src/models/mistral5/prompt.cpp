@@ -176,8 +176,10 @@ bool PromptPath::beside_ready() const {
 
 bool PromptPath::beside_fits(int rows) const {
     if (!beside_ready() || rows <= 0) return false;
-    if (began_ && read_only_) return true;
     const int want = std::min(kMaxChunk, (rows + kMinChunk - 1) / kMinChunk * kMinChunk);
+    if (began_ && read_only_ && rows_ >= want) return true;
+    // a retained workspace smaller than this read must be widened: its chunking would leave a tail the beside path
+    // cannot run as windows
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
@@ -199,12 +201,16 @@ bool PromptPath::prepare_read_only(cudaStream_t st, int rows, std::string& err) 
         size_t free_b = 0, total_b = 0;
         const core::ExpertTier* tier = m_.tier();
         const uint64_t own = work_bytes(want) + kMargin;
+        const uint64_t floor = tier ? tier->free_floor() : 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             cudaGetLastError();
-            return true;   // keep the smaller workspace: the worker reads in chunks
+            err = "mistral5: cannot query free memory for the prompt path";
+            return false;
         }
-        const uint64_t floor = tier ? tier->free_floor() : 0;
-        if (free_b <= floor || free_b - floor < own) return true;
+        if (free_b <= floor || free_b - floor < own) {
+            err = "mistral5: no room to widen the prompt path's buffers beside the decoding slots";
+            return false;
+        }
         if (!end(st, err)) return false;
     }
     return begin_read_only(st, rows, err);

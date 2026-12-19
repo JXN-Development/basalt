@@ -68,7 +68,12 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
     stage_row_kv(slot, false);
     cudaEventRecord(b.stage_ev[slot], stream_);
-    return check(err);
+    if (!check(err)) {
+        segs_.clear();
+        any_head_ = false;
+        return false;
+    }
+    return true;
 }
 
 // The row tables of the segments (staging `slot`): every sparse attention layer's cache of each row, and with `mtp` the
@@ -123,7 +128,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     if (i == 0) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
-        m_.experts()->issue_copies();
+        m_.experts()->issue_copies(v.stream);
         m_.experts()->end_window(v.w.rows, v.stream);
     }
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);

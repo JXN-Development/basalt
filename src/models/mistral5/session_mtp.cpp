@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -82,6 +83,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
     BatchScratch& b = m_.batch();
     const int S = m_.batch_rows();
+    segs_.clear();
     std::vector<Session*> on;
     std::vector<int> at;   // the peers' indices
     int most = 0;
@@ -221,14 +223,33 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         auto it = ds_.graphs.find(key);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second) {
+        } else if (basalt::model::batch_capture_held().load(std::memory_order_relaxed) ||
+                   ds_.direct.insert(key).second) {
             draft_chain(n, keys);
         } else {
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(key, std::move(gr));
+            bool ok = gr.begin(stream_, err);
+            if (ok) {
+                try {
+                    draft_chain(n, keys);
+                } catch (...) {
+                    cudaGraph_t junk = nullptr;
+                    if (cudaStreamEndCapture(stream_, &junk) != cudaSuccess) (void) cudaGetLastError();
+                    if (junk) cudaGraphDestroy(junk);
+                    throw;
+                }
+                ok = gr.end(stream_, err) && gr.launch(stream_, err);
+            }
+            if (ok) {
+                ds_.graphs.emplace(key, std::move(gr));
+            } else if (gr.status() == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                err.clear();
+                ds_.direct.insert(key);
+                draft_chain(n, keys);
+            } else {
+                return {model::Status::Error, "mistral5: the drafter: " + err};
+            }
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};

@@ -445,17 +445,18 @@ bool Session::settle(int64_t pos, std::string& err) {
     }
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
-        // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
+        // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last.
+        // A settle on the beside prompt stream owns the prompt path's work, never the decode windows' shared solo work.
+        Work& w = stream_ == m_.prompt().beside_stream() ? m_.prompt().work() : w_;
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
         if (from < to) {
             std::vector<int32_t> next;
             for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
             const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
             if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
-                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
+                if (!mtp_history(w, from, 1, next.data(), h_last_, err)) return false;
+                if (to - from > 1 && !mtp_history(w, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
+            } else if (!mtp_history(w, from, (int) (to - from), next.data(), h, err)) {
                 return false;
             }
         }
