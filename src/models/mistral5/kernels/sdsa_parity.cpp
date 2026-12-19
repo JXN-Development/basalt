@@ -352,10 +352,17 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"random_4096_r4", 4, 2048, 4096, 4096, 0, 0, false},
         {"random_unaligned1", 1, 2048, 4096, 4093, 0, 1, false},
         {"random_unaligned3", 1, 2048, 4096, 4091, 0, 3, false},
+        {"random_8193_r4", 4, 2048, 8193, 8193, 0, 0, false},
+        {"random_16384_r1", 1, 2048, 16384, 16384, 0, 0, false},
+        {"random_16384_r4", 4, 2048, 16384, 16384, 0, 0, false},
+        {"ties_16384_r4", 4, 2048, 16384, 16384, 2, 0, false},
+        {"random_16384_null_scratch", 1, 2048, 16384, 16384, 0, 0, true},
         {"random_65536_r4_2stage", 4, 2048, 65536, 65536, 0, 0, false},
         {"random_65536_null_scratch", 1, 2048, 65536, 65536, 0, 0, true},
         {"random_partial_last_chunk", 1, 2048, 65536, 33268, 0, 0, false},
         {"random_131072_r1_2stage", 1, 2048, 131072, 131072, 0, 0, false},
+        {"random_131072_r16", 16, 2048, 131072, 131072, 0, 0, false},
+        {"boundary_tie_131072_r8", 8, 2048, 131072, 131072, 2, 0, false},
         {"random_32768_topk10000", 1, 10000, 32768, 32768, 0, 0, false},
         {"all_zeros_fallback_1stage", 1, 2048, 8192, 8192, 1, 0, false},
         {"all_zeros_fallback_2stage", 1, 2048, 65536, 65536, 1, 0, false},
@@ -462,6 +469,77 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
                     (unsigned long long) fnv64(reinterpret_cast<const float*>(got.data()), got.size()));
         for (void* q : {(void*) d_sc, (void*) d_pos, (void*) d_sel, d_scr}) cudaFree(q);
     }
+}
+
+void test_idx_topk_chunking(cudaStream_t st) {
+    constexpr int kTop = 2048;
+    expect(idx_topk_scratch_bytes(4, kTop, 8192) == 0, "idx_topk_scratch_bytes: one chunk needs no scratch");
+    expect(idx_topk_scratch_bytes(4, kTop, 16384) > 0, "idx_topk_scratch_bytes: 16k keys split into chunks");
+    const size_t b1m = idx_topk_scratch_bytes(1024, kTop, 1 << 20);
+    expect(b1m > 0 && b1m <= (64ull << 20), "idx_topk_scratch_bytes: 1M-context scratch is bounded");
+
+    // Runtime calls may use fewer rows and keys than the allocation was sized for; guard bytes after the allocated scratch
+    // must stay untouched.
+    constexpr int kRows = 16;
+    constexpr int64_t kMaxKeys = 131072;
+    const size_t need = idx_topk_scratch_bytes(kRows, kTop, kMaxKeys);
+    constexpr size_t kGuard = 4096;
+    uint8_t* d_scr = nullptr;
+    ck(cudaMalloc((void**) &d_scr, need + kGuard), "malloc topk scratch");
+    ck(cudaMemset(d_scr, 0, need + kGuard), "memset topk scratch");
+    float* d_sc = dev(rnd((size_t) kRows * kMaxKeys, -10.f, 10.f, 1101));
+    int32_t* d_pos = zeros<int32_t>(kRows);
+    int32_t* d_sel = zeros<int32_t>((size_t) kRows * kTop);
+    for (int rows : {1, 4, 8, 16}) {
+        for (int64_t mk : {16384, 65536, 131072}) {
+            std::vector<int32_t> ph((size_t) rows, (int32_t) (mk - 1));
+            ck(cudaMemcpy(d_pos, ph.data(), (size_t) rows * 4, cudaMemcpyHostToDevice), "pos copy");
+            idx_topk(d_sc, kMaxKeys, d_pos, rows, kTop, mk, d_sel, d_scr, st);
+            ck(cudaStreamSynchronize(st), "idx_topk chunk bounds");
+            std::vector<uint8_t> guard(kGuard);
+            ck(cudaMemcpy(guard.data(), d_scr + need, kGuard, cudaMemcpyDeviceToHost), "guard copy");
+            bool clean = true;
+            for (uint8_t b : guard) clean = clean && b == 0;
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "idx_topk scratch guard clean (rows=%d max_keys=%lld)", rows, (long long) mk);
+            expect(clean, msg);
+        }
+    }
+    for (void* p : {(void*) d_scr, (void*) d_sc, (void*) d_pos, (void*) d_sel}) cudaFree(p);
+
+    // Exact max_keys and ld match a rounded-up bucket and the whole-row path, including ties and a compact layout.
+    constexpr int kRows2 = 4;
+    constexpr int64_t kLd = 16384, kExact = 16000;
+    const int32_t pos2[kRows2] = {15999, 12000, 9000, 8000};
+    std::vector<float> h2 = rnd((size_t) kRows2 * kLd, -10.f, 10.f, 1102);
+    for (size_t i = 0; i < h2.size(); i += 7) h2[i] = 1.f;
+    std::vector<float> hc((size_t) kRows2 * kExact);
+    for (int r = 0; r < kRows2; ++r)
+        std::copy(h2.begin() + (size_t) r * kLd, h2.begin() + (size_t) r * kLd + kExact, hc.begin() + (size_t) r * kExact);
+    float *d_s2 = dev(h2), *d_s3 = dev(hc);
+    int32_t* d_p2 = dev(std::vector<int32_t>(pos2, pos2 + kRows2));
+    int32_t *s_exact = zeros<int32_t>(kRows2 * kTop), *s_bucket = zeros<int32_t>(kRows2 * kTop);
+    int32_t *s_null = zeros<int32_t>(kRows2 * kTop), *s_compact = zeros<int32_t>(kRows2 * kTop);
+    void* scr_e = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kRows2, kTop, kExact), 256));
+    void* scr_b = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kRows2, kTop, kLd), 256));
+    void* scr_c = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kRows2, kTop, kExact), 256));
+    idx_topk(d_s2, kLd, d_p2, kRows2, kTop, kExact, s_exact, scr_e, st);
+    idx_topk(d_s2, kLd, d_p2, kRows2, kTop, kLd, s_bucket, scr_b, st);
+    idx_topk(d_s2, kLd, d_p2, kRows2, kTop, kLd, s_null, nullptr, st);
+    idx_topk(d_s3, kExact, d_p2, kRows2, kTop, kExact, s_compact, scr_c, st);
+    ck(cudaStreamSynchronize(st), "idx_topk exact bounds");
+    const auto e = host(s_exact, kRows2 * kTop), b = host(s_bucket, kRows2 * kTop);
+    const auto n = host(s_null, kRows2 * kTop), cp = host(s_compact, kRows2 * kTop);
+    expect(e == b && e == n && e == cp, "idx_topk exact max_keys, bucket and compact ld select bitwise alike");
+    bool ref_ok = true;
+    for (int r = 0; r < kRows2; ++r) {
+        const auto ref = cpu_topk_ref(h2.data() + (size_t) r * kLd, (int64_t) pos2[r] + 1, kTop);
+        for (int i = 0; i < kTop; ++i) ref_ok = ref_ok && e[(size_t) r * kTop + i] == ref[(size_t) i];
+    }
+    expect(ref_ok, "idx_topk exact max_keys matches the CPU selection");
+    for (void* p : {(void*) d_s2, (void*) d_s3, (void*) d_p2, (void*) s_exact, (void*) s_bucket, (void*) s_null,
+                    (void*) s_compact, scr_e, scr_b, scr_c})
+        cudaFree(p);
 }
 
 // The select over deep score rows (the chunk and merge launches together), scores as a score call leaves them.
@@ -805,6 +883,7 @@ int main(int argc, char** argv) {
     test_idx_scores_depth(st, do_bench);
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
+    test_idx_topk_chunking(st);
     test_attend_and_q8_parity(st);
     if (do_bench) {
         run_microbenches(st);

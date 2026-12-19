@@ -11,7 +11,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -553,50 +552,34 @@ int attn_chunks(int top_k, int64_t max_keys) {
     return (int) ((nk + kAttnChunk - 1) / kAttnChunk);
 }
 
-int multiprocessors(cudaStream_t stream) {
-    static std::atomic<int> known[64];
-    int dev = -1;
-#if CUDART_VERSION >= 12080
-    if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        const cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
-        if (ce == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-            if (cudaStreamGetDevice(stream, &dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                dev = -1;
-            }
-        } else if (ce != cudaSuccess) {
-            (void) cudaGetLastError();
-        }
-    }
-#else
-    (void) stream;
-#endif
-    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 1;
-    }
-    if (dev < 0 || dev >= 64) return 1;
-    int v = known[dev].load(std::memory_order_acquire);
-    if (v == 0) {
-        int sms = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
-            v = sms;
-        } else {
-            (void) cudaGetLastError();
-            v = 1;
-        }
-        known[dev].store(v, std::memory_order_release);
-    }
-    return v;
+// The most scratch one window's chunked top-k may take: larger requests reduce their chunks to fit.
+constexpr size_t kTopScratchBudget = 32ull << 20;
+
+size_t topk_listed_bytes(int rows, int top_k, int chunks) {
+    const size_t cand = (size_t) rows * (size_t) chunks * (size_t) top_k * sizeof(uint64_t);
+    const size_t count = (size_t) rows * (size_t) chunks * sizeof(int);
+    return (cand + count + 255u) & ~(size_t) 255u;
 }
 
-int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
-    if (max_keys < kTopChunkMinKeys) return 1;
-    const int sms = multiprocessors(stream);
-    const int64_t min_chunk = std::max<int64_t>(kTopChunkKeys, top_k);
-    const int64_t by_keys = (max_keys + min_chunk - 1) / min_chunk;
-    return (int) std::max<int64_t>(1, std::min<int64_t>({by_keys, sms / std::max(rows, 1), kTopMaxChunks}));
+size_t topk_chunk_bytes(int rows, int top_k, int chunks) {
+    if (rows <= 0 || top_k <= 0 || chunks < 2) return 0;
+    const size_t r = (size_t) rows, k = (size_t) top_k, c = (size_t) chunks;
+    const size_t one = k * sizeof(uint64_t) + sizeof(int);
+    if (chunks <= kTopMergeFan) return r * c * one;
+    const size_t groups = (size_t) ((chunks + kTopMergeFan - 1) / kTopMergeFan);
+    return topk_listed_bytes(rows, top_k, chunks) + r * groups * one;
+}
+
+int top_chunks(int rows, int top_k, int64_t max_keys) {
+    if (rows <= 0 || top_k <= 0 || max_keys < kTopChunkMinKeys) return 1;
+    const int64_t requested = (max_keys + kTopChunkKeys - 1) / kTopChunkKeys;
+    int chunks = (int) std::min<int64_t>(requested, kTopMaxChunks);
+    while (chunks >= 2 && topk_chunk_bytes(rows, top_k, chunks) > kTopScratchBudget) --chunks;
+    return chunks >= 2 ? chunks : 1;
+}
+
+int top_chunk_size(int64_t max_keys, int chunks) {
+    return chunks >= 2 ? (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024) : 0;
 }
 
 template <bool Q8>
@@ -686,23 +669,23 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 }
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
-    if (max_keys < kTopChunkMinKeys) return 0;
-    const int sms = multiprocessors(nullptr);
-    const int64_t min_chunk = std::max<int64_t>(kTopChunkKeys, top_k);
-    const int64_t by_keys = std::min<int64_t>((max_keys + min_chunk - 1) / min_chunk, kTopMaxChunks);
-    if (by_keys < 2) return 0;   // any row count: a batch's segments, fewer rows each, split under its sizing
-    const int64_t blocks = std::min<int64_t>(sms, (int64_t) rows * by_keys);
-    // the candidates, then (when the merge takes two levels) the lists of at most a quarter as many groups of chunks
-    const int64_t group_lists = (blocks + 3) / 4;
-    return (size_t) (blocks + group_lists) * (top_k * sizeof(uint64_t) + sizeof(int)) + 512;
+    if (rows <= 0 || top_k <= 0 || max_keys < kTopChunkMinKeys) return 0;
+    // The call may run fewer rows than the allocation's maximum: size for the largest chunk plan a row count up to `rows`
+    // can take, so narrower calls still fit the same scratch.
+    size_t worst = 0;
+    for (int r = 1; r <= rows; ++r) {
+        const int chunks = top_chunks(r, top_k, max_keys);
+        if (chunks >= 2) worst = std::max(worst, topk_chunk_bytes(r, top_k, chunks));
+    }
+    return worst;
 }
 
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     const cudaStream_t st = (cudaStream_t) stream;
-    const int chunks = top_chunks(rows, top_k, max_keys, st);
-    const int chunk = chunks >= 2 ? (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024) : 0;
+    const int chunks = top_chunks(rows, top_k, max_keys);
+    const int chunk = top_chunk_size(max_keys, chunks);
     if (chunks < 2 || !scratch || chunk < top_k) {
         if (max_keys <= 8192) {
             bk::launch_pdl(idx_topk_reg8k_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
@@ -711,7 +694,8 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         }
     } else {
         auto* cand = static_cast<uint64_t*>(scratch);
-        auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
+        auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) +
+                                             (size_t) rows * (size_t) chunks * (size_t) top_k * sizeof(uint64_t));
         const dim3 cgrid((unsigned) chunks, (unsigned) rows);
         if (chunk <= 8192) {
             bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
@@ -722,7 +706,7 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         }
         if (chunks > kTopMergeFan) {
             const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
-            const size_t listed = ((size_t) rows * chunks * (top_k * sizeof(uint64_t) + sizeof(int)) + 255) & ~(size_t) 255;
+            const size_t listed = topk_listed_bytes(rows, top_k, chunks);
             auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
             auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
             bk::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads), 0, st, pos,
