@@ -196,6 +196,11 @@ struct GdpSeg {
 struct GdpOff {
     int64_t conv_state = 0, rec = 0, ab = 0, state = 0;
 };
+/// A batch window's segment of the sparse attention's rows (row0 .. row0 + rows of the window).
+struct SdsaSeg {
+    int32_t row0;
+    int32_t rows;
+};
 /// gdp_conv_prep of a batch window's `rows` rows (proj and ab_in the window's rows), each segment's on its session's
 /// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's.
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
@@ -243,6 +248,8 @@ constexpr const char* kv_fmt_name(KvFmt f) {
 }
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
+/// Rows of a decode indexer-scores block (and a segment-table tile).
+constexpr int kDecScoreRows = 4;
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {
@@ -256,8 +263,10 @@ struct SdsaCache {
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
-/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows. With `row_kv`
+/// (device [rows]) row r writes its cache base at row_kv[r] (c's format and stride), not at c.kv.
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              const uint8_t* const* row_kv = nullptr);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
@@ -265,11 +274,12 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 /// head_scale. kw rows `ld_kw` apart.
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream);
+                 void* stream, const uint8_t* const* row_idx = nullptr);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
-                int64_t max_keys, float* scores, int64_t ld, void* stream);
+                int64_t max_keys, float* scores, int64_t ld, void* stream, const uint8_t* const* row_idx = nullptr,
+                const SdsaSeg* segs = nullptr, int nseg = 0, int tiles = 0);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected in two stages over several blocks, with the same result as one block.

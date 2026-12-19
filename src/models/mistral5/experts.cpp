@@ -34,6 +34,7 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    bool all_main = false;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
@@ -245,13 +246,15 @@ struct TierExperts::Impl {
         }
         remember();
         tables = true;
+        all_main = tier->all_on_main();
         return true;
     }
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
         tier->settle();
-        if (window && tables && unchanged()) return true;   // the tables are what the last rebuild left
+        const bool main = tier->all_on_main();
+        if (window && tables && main == all_main && unchanged()) return true;   // the tables are what the last rebuild left
         return place(stream, err);
     }
 
@@ -392,13 +395,14 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     return out;
 }
 
-bool TierExperts::off_card() const { return impl_->off; }
+bool TierExperts::off_card() const { return !impl_->all_main; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    if (p.all_main) return true;
     p.wake();
     return p.ready(stream, err, true);
 }
@@ -454,15 +458,17 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
-    if (!p.off || p.model->prompt_beside_in_use()) return;
+    if (!p.off || p.all_main || p.model->prompt_beside_in_use()) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
+    p.all_main = p.tier->all_on_main();
+    if (p.all_main) return;
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
 }
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off || p.all_main) return;
     p.log_rows = rows;
     if (p.direct_on) {
         if (std::string e; !p.pd->settle(e)) p.fail(e);
@@ -480,7 +486,7 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
 
 void TierExperts::settle_rows(int row0, int kept) {
     Impl& p = *impl_;
-    if (!p.off || p.log_rows <= 0) return;
+    if (!p.off || p.all_main || p.log_rows <= 0) return;
     for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
 }
 
@@ -489,7 +495,14 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     if (!p.off) return true;
     if (failed(err)) return false;
     if (p.model->prompt_beside_in_use()) return true;
-    return p.ready(stream, err) && p.learn(err);
+    if (!p.ready(stream, err)) return false;
+    if (p.all_main) {
+        p.log_rows = 0;
+        return true;
+    }
+    const bool ok = p.learn(err);
+    p.all_main = p.tier->all_on_main();
+    return ok;
 }
 
 bool TierExperts::failed(std::string& err) const {

@@ -58,11 +58,12 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = ((uint64_t) !ex->off_card() << 63) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            } else if (basalt::model::batch_capture_held().load(std::memory_order_relaxed) ||
+                       direct_.insert(key).second || nocapture_.count(key) != 0) {   // no capture beside a prompt read
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
@@ -182,9 +183,17 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
-    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
-    else
-        for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
+    if (segs_.empty() || state == -1) {
+        keys_of_rows(c, 0, rows);
+    } else {   // every row in one launch each, each on its session's cache (the batch's row table)
+        BatchScratch& b = m_.batch();
+        const int layer_slot = state == kMtpState ? g_.sdsa_layers() : state;
+        kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_,
+                 b.row_kv + (size_t) layer_slot * kBatchCap);
+        if (!keys_only)
+            idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, stream_,
+                        b.row_idx + (size_t) layer_slot * kBatchCap);
+    }
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
@@ -217,18 +226,33 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     } else {
         // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
         // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
+        const int layer_slot = state == kMtpState ? g_.sdsa_layers() : state;
         int64_t most = 1;
+        int max_seg_rows = 0;
         for (const Seg& sg : segs_) {
-            const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     stream_);
             most = std::max(most, sg.keys);
+            max_seg_rows = std::max(max_seg_rows, sg.rows);
+        }
+        BatchScratch& b = m_.batch();
+        if (max_seg_rows <= 8 && b.row_idx != nullptr && b.sseg != nullptr &&
+            (int64_t) rows * most <= w.score_cap) {
+            const SdsaCache& sc0 = seg_cache(segs_[0], state);
+            const int tiles = (max_seg_rows + kDecScoreRows - 1) / kDecScoreRows;
+            idx_scores(w.qf, w.qw, pos, rows, H, g_.top_k, sc0, most, w.scores, most, stream_,
+                       b.row_idx + (size_t) layer_slot * kBatchCap, b.sseg, (int) segs_.size(), tiles);
+            idx_topk(w.scores, most, pos, rows, g_.top_k, most, w.sel, w.top_scr, stream_);
+        } else {
+            for (const Seg& sg : segs_) {
+                const SdsaCache& sc = seg_cache(sg, state);
+                idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H,
+                           g_.top_k, sc, sg.keys, w.scores, sg.keys, stream_);
+                idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k,
+                         w.top_scr, stream_);
+            }
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
-                         m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+                         m_.batch().row_kv + (size_t) layer_slot * kBatchCap);
     }
     mx8(w, s.out, w.att, rows, out, !use_q8);
 }
