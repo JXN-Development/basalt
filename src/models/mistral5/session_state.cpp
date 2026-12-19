@@ -236,6 +236,36 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     return {};
 }
 
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    if (!copies_cells() || positions <= 0 || positions > m_.context()) return false;
+    const auto* f = dynamic_cast<const Session*>(&from);
+    if (!f || f == this || &f->m_ != &m_ || f->stale_ || f->backed_ < positions || f->cs_ != cs_ || !f->cells_ || !cells_)
+        return false;
+    return pk_.growth(positions) <= m_.kv_pool().pool.free();
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    auto* f = dynamic_cast<Session*>(&from);
+    if (!f || &f->m_ != &m_) return {model::Status::Error, "mistral5: cells copy only from another slot of this engine"};
+    if (!copies_cells() || positions <= 0 || positions > m_.context())
+        return {model::Status::Error, "mistral5: positions past the context"};
+    if (f->stale_) return stale();
+    if (f->backed_ < positions || !f->cells_)
+        return {model::Status::Error, "mistral5: the source slot does not hold those positions"};
+    if (f->cs_ != cs_) return {model::Status::Error, "mistral5: the source slot has another cell layout"};
+    if (model::Result r = ensured(positions); !r.ok()) return r;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || cudaStreamSynchronize(f->stream_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {model::Status::Error, "mistral5: the cell copy stream failed"};
+    }
+    if (core::device_copy(cells_, f->cells_, (size_t) positions * (size_t) cs_, cudaMemcpyDeviceToDevice) != cudaSuccess)
+        return {model::Status::Error, "mistral5: copying the cells failed"};
+    if ((int64_t) f->hist_.size() >= positions)
+        hist_.assign(f->hist_.begin(), f->hist_.begin() + (std::ptrdiff_t) positions);
+    stale_ = true;   // until running_restored mounts the checkpoint's state
+    return {};
+}
+
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||

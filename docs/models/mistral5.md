@@ -95,7 +95,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8; `--kv nvfp4` stores them
   as 288-byte NVFP4 rows (128 B K data, 16 B K scales, 128 B V data, 16 B V scales), cutting the cells to about 4.5 KB a
-  position. The pool is sized from the card's free memory past the shared scratch, the reserve and the slots' window
+  position. A prompt that starts another slot's checkpoint copies that prefix's cells on the card instead of reading it
+  again. The pool is sized from the card's free memory past the shared scratch, the reserve and the slots' window
   graphs (at least one whole-context conversation); a conversation's cells grow into the expert copies, which give way
   as it grows. With FP8 rows at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
