@@ -309,7 +309,7 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
-    if (backed_ > 0) pk_.trim(0, m_.kv_pool());
+    pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();

@@ -16,7 +16,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
-| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+| Attention cache | on the 8 sparse attention layers, one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows; the MTP block's cache stays BF16, 1,024 bytes a row); `--kv int8` stores the attention rows as int8 with the same scales; `--kv nvfp4` stores them as 288-byte NVFP4 rows (E2M1 codes, an E4M3 scale per 16 values, no Hadamard rotation) |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
@@ -30,7 +30,12 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
-  itself reads the FP8 key and value rows.
+  itself reads the key and value rows in the chosen `--kv` format.
+- **NVFP4 cache (`--kv nvfp4`):** each side's 256 values are 16 groups of 16; a group's scale is E4M3 round-to-nearest of
+  its largest magnitude over 6 (saturated at 448; a decoded 0 scale divides by 1.0), and each value rounds to the nearest
+  E2M1 code of its ratio to that scale. A row is 288 bytes (`[K data 128 B | K scales 16 B | V data 128 B | V scales 16 B]`),
+  with E2M1 codes two a byte (even low nibble, odd high nibble) and a sign bit. Decoded values are exact in BF16. No Hadamard
+  rotation is applied. The format is opt-in; `fp8` remains the default and NVFP4 is not quality-scored here.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
@@ -65,8 +70,8 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
-card in the same way as the main card's.
+`--kv int8`, `--kv nvfp4` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on
+the card in the same way as the main card's.
 
 ## Reproduce
 

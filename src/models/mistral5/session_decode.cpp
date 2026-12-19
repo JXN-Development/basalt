@@ -87,7 +87,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 std::string Session::info_words() const {
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    return core::tier_info_words({&t, 1}, std::string("kv=") + kv_fmt_name(m_.kv_fmt()));
 }
 
 Session::ExpertCounts Session::expert_counts() const {

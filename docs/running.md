@@ -27,7 +27,7 @@ slots (64): vLLM's `max_num_seqs`. `--max-running 1` is the same as leaving it o
 order. A start pays for the N it is given: the batch windows and the slots' shared buffers are sized for N slots' rows, so 8 slots
 reserve less than 64 and one slot reserves least (the start log's expert cache or KV pool line is larger by what that leaves). One long agent session can hold most of the pool while short requests run beside it, and a
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
-it holds. A conversation that gives up its slot on Inkling 2 Mini keeps its KV cells in the pool: a later turn maps them back without
+it holds. A conversation that gives up its slot on Inkling 2 Mini or Mistral 5 Nano keeps its KV cells in the pool: a later turn maps them back without
 copying, and the pool evicts the longest-idle one only when a grow runs short. When the pool runs short, detached conversations
 whose slots were reused are evicted first (the longest idle first), then idle slot conversations move to the conversation cache
 (the longest idle first), then a new request waits for a running one to end, and a running slot that cannot grow is preempted (its

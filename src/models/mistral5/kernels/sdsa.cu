@@ -2,6 +2,7 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
 #include "sdsa_topk.cuh"
@@ -78,11 +79,32 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
+    const KvFmt f = (KvFmt) fmt;
+    uint8_t* row = cache + (size_t) pos[r] * cs;
+    if (f == KvFmt::Nvfp4) {
+        const int part = g >> 1, half = g & 1;
+        const int group = lane >> 2, sub = lane & 3;
+        const int base = group * 16 + sub * 4;
+        float x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = src[base + i];
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+        const uint32_t sc = bk::kv4_e4m3_code(a / 6.0f);
+        const float s = bk::kv4_e4m3_value(sc);
+        const float safe = s == 0.0f ? 1.0f : s;
+        uint8_t* dst = row + part * kNvfp4SideBytes + half * (kNvfp4DataBytes / 2) + group * 8 + sub * 2;
+        dst[0] = (uint8_t) (bk::kv4_e2m1_code(x[0] / safe) | (bk::kv4_e2m1_code(x[1] / safe) << 4));
+        dst[1] = (uint8_t) (bk::kv4_e2m1_code(x[2] / safe) | (bk::kv4_e2m1_code(x[3] / safe) << 4));
+        if (sub == 0) row[part * kNvfp4SideBytes + kNvfp4DataBytes + half * 8 + group] = (uint8_t) sc;
+        return;
+    }
     float x[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
-    const KvFmt f = (KvFmt) fmt;
-    uint8_t* row = cache + (size_t) pos[r] * cs;
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
 #pragma unroll
@@ -592,6 +614,10 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                 bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
                                scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
                 break;
+            case KvFmt::Nvfp4:
+                bk::launch_pdl(attend_kernel<KvFmt::Nvfp4>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
+                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
         bk::launch_pdl(merge_kernel<Q8>, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out,
@@ -715,6 +741,10 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
             break;
         case KvFmt::Bf16:
             attend_rows_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                                     c.kv, cs, out, 0);
+            break;
+        case KvFmt::Nvfp4:
+            attend_rows_kernel<KvFmt::Nvfp4><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
                                                                                       c.kv, cs, out, 0);
             break;
     }

@@ -149,6 +149,11 @@ public:
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    bool vram_cells_supported() const override { return true; }
+    model::Result detach_vram_cells(core::VramCells& out, int64_t positions) override;
+    model::Result attach_vram_cells(core::VramCells& in, int64_t positions) override;
+    void release_vram_cells(core::VramCells& in) override;
+    bool kv_back_room(int64_t positions) const override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;

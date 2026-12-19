@@ -211,13 +211,36 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
 /// A cache row's format: the release's FP8 (E4M3 codes, a power-of-two scale per 128 values), int8 (an absmax/127 scale per
-/// 128 values), or BF16 (the MTP block's).
-enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2 };
-/// Bytes of one cached position: key then value, 256 values each, then 4 fp32 scales (key's two, value's two) unless BF16.
+/// 128 values), NVFP4 (E2M1 codes, an E4M3 scale per 16 values, 288-byte rows) or BF16 (the MTP block's).
+enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2, Nvfp4 = 3 };
+/// NVFP4 row layout: key data, key scales, value data, value scales; 128 data bytes (2 codes a byte) and 16 scale bytes a side.
+constexpr size_t kNvfp4DataBytes = kSdsaHeadDim / 2;
+constexpr size_t kNvfp4ScaleBytes = kSdsaHeadDim / 16;
+constexpr size_t kNvfp4SideBytes = kNvfp4DataBytes + kNvfp4ScaleBytes;
+constexpr size_t kNvfp4RowBytes = 2 * kNvfp4SideBytes;
+/// Bytes of one cached position: key then value, 256 values each, then 4 fp32 scales (key's two, value's two) unless BF16;
+/// 288 bytes for NVFP4 (`2 * (128 + 16)`).
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
+constexpr size_t kv_row_bytes(KvFmt f) {
+    return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim
+                            : f == KvFmt::Nvfp4 ? kNvfp4RowBytes
+                                                : 2 * (size_t) kSdsaHeadDim + 16;
+}
+/// The cache format's name in logs and INFO lines.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr const char* kv_fmt_name(KvFmt f) {
+    switch (f) {
+        case KvFmt::Fp8: return "fp8";
+        case KvFmt::Int8: return "int8";
+        case KvFmt::Nvfp4: return "nvfp4";
+        case KvFmt::Bf16: return "bf16";
+    }
+    return "fp8";
+}
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
 

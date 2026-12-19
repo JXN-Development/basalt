@@ -4,7 +4,7 @@
 //   1. the wide residual: stream_step (write, reads, q8_1 codes); the glue: relu2, relu2_q8_1, latent_combine, mtp_concat
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
-//   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
+//   3. the sparse MQA: kv_store (FP8, int8, NVFP4) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
@@ -86,6 +86,10 @@ float e4m3(uint8_t c) {
     const int s = c >> 7, e = (c >> 3) & 15, m = c & 7;
     const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
     return (float) (s ? -v : v);
+}
+double e2m1(uint8_t c) {
+    static constexpr double mag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    return (c & 8 ? -1.0 : 1.0) * mag[c & 7];
 }
 float bf16(uint16_t b) {
     const uint32_t u = (uint32_t) b << 16;
@@ -486,6 +490,12 @@ void test_gdp() {
 // ---- 3. the sparse MQA ------------------------------------------------------------------------------------------------
 // The value of element i of part (0 key, 1 value) of a host copy of a cache row.
 double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
+    if (f == KvFmt::Nvfp4) {
+        const uint8_t* side = row + part * kNvfp4SideBytes;
+        const uint8_t b = side[i >> 1];
+        const uint8_t c = (i & 1) ? (uint8_t) (b >> 4) : (uint8_t) (b & 15);
+        return e2m1(c) * (double) e4m3(side[kNvfp4DataBytes + (i >> 4)]);
+    }
     float s;
     std::memcpy(&s, row + 2 * kSdsaHeadDim + 4 * (part * 2 + (i >> 7)), 4);
     const uint8_t c = row[part * 256 + i];
@@ -493,7 +503,7 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
 }
 
 void test_sdsa(KvFmt fmt) {
-    const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
+    const char* tag = kv_fmt_name(fmt);
     const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
     const int64_t ld = 2 * D + 32;
     auto kv = rnd((size_t) P * ld, -3, 3, 41);
@@ -515,7 +525,7 @@ void test_sdsa(KvFmt fmt) {
                 qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref));
             }
     std::printf("kv_store %s: max |stored - value| %.4f\n", tag, qerr);
-    expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
+    expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : fmt == KvFmt::Int8 ? 0.013 : 0.55), "kv_store rounding");
 
     // rows at the last positions, a selection of every other key for the rows past top_k
     std::vector<int32_t> qpos = {3, 63, 64, 150, 298, 299};
@@ -960,6 +970,7 @@ int main() {
         test_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
+        test_sdsa(KvFmt::Nvfp4);
         test_topk_split();
         test_vision();
         test_head_screen();

@@ -104,7 +104,7 @@ model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
-    if (positions >= backed_) return;
+    if (positions > 0 && positions >= backed_) return;
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
@@ -117,6 +117,70 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
     return line;
+}
+
+// The conversation's per-position cells (every sparse attention layer's and the MTP block's) leave the slot's addresses
+// and stay in the card's KV pool: the pool keeps counting their bytes, and another slot maps the same pages back later.
+// The fixed region (states) is not detached and stays mapped for running_state save/restore.
+model::Result Session::detach_vram_cells(core::VramCells& out, int64_t positions) {
+    if (stale_) return stale();
+    if (positions <= 0 || positions > backed_ || positions > m_.context())
+        return {model::Status::Error, "mistral5: positions past the backed caches"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        out = {};
+        return {model::Status::Error, "mistral5: the session stream failed"};
+    }
+    out = {};
+    out.positions = positions;
+    std::string err;
+    if (!pk_.detach_cells(positions, out, m_.kv_pool(), err)) {
+        out = {};
+        return {model::Status::Error, "mistral5: " + err};
+    }
+    backed_ = 0;
+    return {};
+}
+
+model::Result Session::attach_vram_cells(core::VramCells& in, int64_t positions) {
+    if (positions <= 0 || positions > m_.context())
+        return {model::Status::Error, "mistral5: positions past the context"};
+    if (in.positions != positions)
+        return {model::Status::Error, "mistral5: the detached cells hold another conversation extent"};
+    if (in.arrays.size() != 1) return {model::Status::Error, "mistral5: the detached cells hold other caches"};
+    const bool fixed_before = pk_.backing() > pk_.cell_backing();
+    size_t at = 0;
+    uint64_t taken = 0;
+    bool refused = false;
+    std::string err;
+    if (!pk_.attach_cells(in, at, positions, m_.kv_pool(), stream_, refused, err, 0, &taken)) {
+        if (!fixed_before) pk_.trim(0, m_.kv_pool());
+        return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
+    }
+    if (at != in.arrays.size()) {
+        core::VramCells back;
+        std::string ignored;
+        if (pk_.detach_cells(positions, back, m_.kv_pool(), ignored)) {
+            in.arrays = std::move(back.arrays);
+            in.bytes = back.bytes;
+        }
+        if (!fixed_before) pk_.trim(0, m_.kv_pool());
+        return {model::Status::Error, "mistral5: the detached cells hold more caches than the session"};
+    }
+    backed_ = positions;
+    return {};
+}
+
+void Session::release_vram_cells(core::VramCells& in) {
+    if (in.empty()) return;
+    size_t at = 0;
+    pk_.release_cells(in, at, m_.kv_pool());
+    in = {};
+}
+
+bool Session::kv_back_room(int64_t positions) const {
+    if (positions <= 0) return true;
+    if (positions > m_.context()) return false;
+    return pk_.growth(positions) <= m_.kv_pool().pool.free();
 }
 
 // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
