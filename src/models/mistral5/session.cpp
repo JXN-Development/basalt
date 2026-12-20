@@ -19,6 +19,10 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+int Session::prefill_beside_rows() const {
+    return prompt_beside_limit(m_.prompt_beside_ok(), m_.experts()->off_card());
+}
+
 namespace {
 
 size_t q8_bytes(int64_t rows, int64_t K) { return (size_t) rows * (size_t) (K / 32) * 36; }

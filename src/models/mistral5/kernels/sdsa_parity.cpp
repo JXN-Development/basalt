@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::models::mistral5 {
+int idx_topk_chunks_for_test(int rows, int top_k, int64_t max_keys, int sms);
+}
+
 namespace {
 using namespace basalt::models::mistral5;
 
@@ -382,6 +386,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"tail_partial_82000_ties_r1", 1, 2048, 82000, 82000, 2, 0, false},
         {"random_200000_r2", 2, 2048, 200000, 200000, 0, 0, false},
         {"random_200000_topk3000_r1", 1, 3000, 200000, 200000, 0, 0, false},
+        {"prompt_1m_r16", 16, 2048, 1 << 20, 1 << 20, 0, 0, false},
     };
     for (const Case& c : cases) {
         const int64_t ld = c.max_keys + 4;
@@ -477,6 +482,15 @@ void test_idx_topk_chunking(cudaStream_t st) {
     expect(idx_topk_scratch_bytes(4, kTop, 16384) > 0, "idx_topk_scratch_bytes: 16k keys split into chunks");
     const size_t b1m = idx_topk_scratch_bytes(1024, kTop, 1 << 20);
     expect(b1m > 0 && b1m <= (64ull << 20), "idx_topk_scratch_bytes: 1M-context scratch is bounded");
+    expect(idx_topk_chunks_for_test(188, kTop, 32768, 188) == 1, "top_chunks: rows == SMs stay single-stage");
+    expect(idx_topk_chunks_for_test(512, kTop, 32768, 188) == 1, "top_chunks: wide prompt rows stay single-stage");
+    expect(idx_topk_chunks_for_test(187, kTop, 32768, 188) == 4, "top_chunks: low rows keep REG8K split");
+    expect(idx_topk_chunks_for_test(64, kTop, 131072, 188) == 16, "top_chunks: rows=64 128k keys keep 16 REG8K chunks");
+    expect(idx_topk_chunks_for_test(4, kTop, 131072, 188) == 16, "top_chunks: low-row 128k keys keep REG8K split");
+    expect(idx_topk_chunks_for_test(16, kTop, 1 << 20, 188) == 11, "top_chunks: 1M prompt rows=16 use old 11-chunk cap");
+    expect(idx_topk_chunks_for_test(64, kTop, 1 << 20, 188) == 2, "top_chunks: wide 1M rows fall back to old cap");
+    expect(idx_topk_chunks_for_test(4, kTop, 1 << 20, 188) == 47, "top_chunks: 1M low rows fall back to old cap");
+    expect(idx_topk_chunks_for_test(128, kTop, 131072, 188) == 1, "top_chunks: scratch-budget fallback uses old cap");
 
     // Runtime calls may use fewer rows and keys than the allocation was sized for; guard bytes after the allocated scratch
     // must stay untouched.

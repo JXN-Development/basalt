@@ -177,12 +177,7 @@ void Session::flush_draft_ctx() {
     dctx_pending_ = false;
 }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
-int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
-}
+int Session::chunk_from() const { return prompt_chunk_from(m_.experts()->off_card()); }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left

@@ -238,6 +238,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             most = std::max(most, seg_keys(sg));
             max_seg_rows = std::max(max_seg_rows, sg.rows);
         }
+        // The drafter's active prefix keeps the chain's full key bound so its rows' bits match the full batch pass.
+        if (state == kMtpState && keys > 0) most = keys;
         BatchScratch& b = m_.batch();
         if (max_seg_rows <= 8 && b.row_idx != nullptr && b.sseg != nullptr &&
             (int64_t) rows * most <= w.score_cap) {

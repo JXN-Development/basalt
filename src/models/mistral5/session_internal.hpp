@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -186,7 +187,7 @@ public:
     /// With other slots: a read's chunks on the grid; a prompt-path piece reads beside their windows when every expert
     /// is on the main card.
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
-    int prefill_beside_rows() const override { return m_.prompt_beside_ok() ? chunk_from() + 1 : std::numeric_limits<int>::max(); }
+    int prefill_beside_rows() const override;
     bool prefill_beside_ok(int rows) const override;
     bool prefill_beside_begin(int rows) override;
     void prefill_beside_end() override;
@@ -280,7 +281,7 @@ private:
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
-    void draft_rows(int rows, int n, int64_t keys);
+    void draft_rows(int rows, int n, int64_t keys, const int* pending);
 
     Mistral5Model& m_;
     const Geometry& g_;

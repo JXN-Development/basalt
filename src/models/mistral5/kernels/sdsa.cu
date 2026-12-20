@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -570,12 +571,67 @@ size_t topk_chunk_bytes(int rows, int top_k, int chunks) {
     return topk_listed_bytes(rows, top_k, chunks) + r * groups * one;
 }
 
-int top_chunks(int rows, int top_k, int64_t max_keys) {
+int multiprocessors(cudaStream_t stream) {
+    static std::atomic<int> known[64];
+    int dev = -1;
+#if CUDART_VERSION >= 12080
+    if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
+        if (ce == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            if (cudaStreamGetDevice(stream, &dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev = -1;
+            }
+        } else if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    }
+#else
+    (void) stream;
+#endif
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
+    }
+    if (dev < 0 || dev >= 64) return 1;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            v = sms;
+        } else {
+            (void) cudaGetLastError();
+            v = 1;
+        }
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v;
+}
+
+int old_top_chunks(int rows, int top_k, int64_t max_keys, int sms) {
+    const int64_t min_chunk = std::max<int64_t>(kTopChunkKeys, top_k);
+    const int64_t by_keys = (max_keys + min_chunk - 1) / min_chunk;
+    const int64_t by_sms = std::max<int64_t>(1, sms / std::max(rows, 1));
+    return (int) std::min<int64_t>({by_keys, by_sms, (int64_t) kTopMaxChunks});
+}
+
+// Rows that saturate the card with one block each stay single-stage; otherwise split only when the
+// requested chunks fit both the chunk cap and the scratch budget, falling back to the old SM/row cap.
+int top_chunks_for_sms(int rows, int top_k, int64_t max_keys, int sms) {
     if (rows <= 0 || top_k <= 0 || max_keys < kTopChunkMinKeys) return 1;
+    if (rows >= sms) return 1;
     const int64_t requested = (max_keys + kTopChunkKeys - 1) / kTopChunkKeys;
-    int chunks = (int) std::min<int64_t>(requested, kTopMaxChunks);
+    int chunks = 0;
+    if (requested <= kTopMaxChunks) chunks = (int) requested;
+    if (chunks < 2 || topk_chunk_bytes(rows, top_k, chunks) > kTopScratchBudget)
+        chunks = old_top_chunks(rows, top_k, max_keys, sms);
     while (chunks >= 2 && topk_chunk_bytes(rows, top_k, chunks) > kTopScratchBudget) --chunks;
     return chunks >= 2 ? chunks : 1;
+}
+
+int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
+    return top_chunks_for_sms(rows, top_k, max_keys, multiprocessors(stream));
 }
 
 int top_chunk_size(int64_t max_keys, int chunks) {
@@ -625,6 +681,11 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 
 }  // namespace
 
+// Selection hook for sdsa_parity.cpp.
+int idx_topk_chunks_for_test(int rows, int top_k, int64_t max_keys, int sms) {
+    return top_chunks_for_sms(rows, top_k, max_keys, sms);
+}
+
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
               const uint8_t* const* row_kv) {
     if (rows <= 0) return;
@@ -672,9 +733,10 @@ size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     if (rows <= 0 || top_k <= 0 || max_keys < kTopChunkMinKeys) return 0;
     // The call may run fewer rows than the allocation's maximum: size for the largest chunk plan a row count up to `rows`
     // can take, so narrower calls still fit the same scratch.
+    const int sms = multiprocessors(nullptr);
     size_t worst = 0;
     for (int r = 1; r <= rows; ++r) {
-        const int chunks = top_chunks(r, top_k, max_keys);
+        const int chunks = top_chunks_for_sms(r, top_k, max_keys, sms);
         if (chunks >= 2) worst = std::max(worst, topk_chunk_bytes(r, top_k, chunks));
     }
     return worst;
@@ -684,7 +746,7 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     const cudaStream_t st = (cudaStream_t) stream;
-    const int chunks = top_chunks(rows, top_k, max_keys);
+    const int chunks = top_chunks(rows, top_k, max_keys, st);
     const int chunk = top_chunk_size(max_keys, chunks);
     if (chunks < 2 || !scratch || chunk < top_k) {
         if (max_keys <= 8192) {
