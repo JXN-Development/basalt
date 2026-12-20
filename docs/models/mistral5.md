@@ -59,11 +59,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows runs in chunks
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A final tail of up to 320 rows stays on the decode windows.
   When every expert is on the main card, a prompt piece that runs the prompt path reads beside the other slots' decode
   windows on the prompt path's own stream and buffers, with the windows' rounds going on between its layer slices.
   Otherwise a piece reads between the windows.

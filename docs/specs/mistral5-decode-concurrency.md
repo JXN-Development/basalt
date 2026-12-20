@@ -287,13 +287,13 @@ Evidence (outside pure decode, but affects agentic wall time): in the 16-slot tr
 tokens) ran ~66 tok/s per stream while later turns with ~650 fresh tokens per request ran 40-48 tok/s per stream.
 `read_beside` credits `step_tokens(R) = 2048 - R` prompt tokens per decode round (`include/basalt/model/beside.hpp:22-45`,
 `src/program/serve/session_request_read.cpp:389-439`), so a ~650-token suffix is allowed alongside one decode round;
-short deltas below `prefill_beside_rows = 2*kRows+1 = 33` run synchronously on the serving thread
+short deltas below `prefill_beside_rows = chunk_from()+1 = 321` run synchronously on the serving thread
 (`session_prompt.cpp:182-185`, `session_request_read.cpp:280-339`). The 16-slot trace wall includes ~45k fresh
 prompt tokens read at ~14k tok/s full-card rate (~3 s of 14.4 s GPU time).
 
 Proposed change (spike first): measure GPU share and decode round stretch during real per-turn suffix reads
 (with/without beside pacing), determine whether reducing the per-round prompt credit, batching/overlapping multiple
-new suffixes, or changing the 33-row beside threshold improves aggregate and tail latency without hurting single
+new suffixes, or changing the 321-row beside threshold improves aggregate and tail latency without hurting single
 stream. Do not change prompt scheduling in the same change as decode kernel work.
 
 Checks: reproduce the 16-slot 4-turn trace with `--decode-timing`/statistics per turn; compare aggregate, per-stream
