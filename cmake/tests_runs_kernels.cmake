@@ -80,6 +80,21 @@ if(BASALT_COPY_EVICTION_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(copy_eviction_test PROPERTIES TIMEOUT 2400 SKIP_RETURN_CODE 77)
 endif()
 
+# Mistral 5's thinking-budget continuation over the Python server: a 1571-token prompt at --spec 4 gives one content
+# hash cold, warm from its prompt checkpoint and in an 8-way burst, with every expert on the main card. Configure with
+# -DBASALT_MISTRAL5_IDENTITY_MODEL=/path/to/mistral5.basalt (or the shared BASALT_BATCH_IDENTITY_MODEL when that pack is
+# Mistral 5; the script skips other architectures) and optional -DBASALT_MISTRAL5_IDENTITY_ARGS=...
+set(_mistral5_identity_model "${BASALT_MISTRAL5_IDENTITY_MODEL}")
+if(NOT _mistral5_identity_model)
+  set(_mistral5_identity_model "${BASALT_BATCH_IDENTITY_MODEL}")
+endif()
+if(_mistral5_identity_model AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME mistral5_prompt_identity_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/mistral5_prompt_identity_test.py
+                          $<TARGET_FILE:basalt> ${_mistral5_identity_model} -- ${BASALT_MISTRAL5_IDENTITY_ARGS})
+  set_tests_properties(mistral5_prompt_identity_test PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+endif()
+
 # a batch slot stopped by its client holds what the client saw, so the conversation continues without a re-read (same model
 # variable as above)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
