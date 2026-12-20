@@ -634,6 +634,12 @@ int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
     return top_chunks_for_sms(rows, top_k, max_keys, multiprocessors(stream));
 }
 
+int top_chunks_budget_cap(int rows, int top_k, int max_chunks) {
+    int chunks = std::min(max_chunks, kTopMaxChunks);
+    while (chunks >= 2 && topk_chunk_bytes(rows, top_k, chunks) > kTopScratchBudget) --chunks;
+    return chunks >= 2 ? chunks : 1;
+}
+
 int top_chunk_size(int64_t max_keys, int chunks) {
     return chunks >= 2 ? (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024) : 0;
 }
@@ -681,9 +687,16 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 
 }  // namespace
 
-// Selection hook for sdsa_parity.cpp.
+// Selection hooks for sdsa_parity.cpp.
+int idx_topk_chunks_for_test(int rows, int top_k, int64_t max_keys, int sms);
+size_t idx_topk_chunk_bytes_for_test(int rows, int top_k, int chunks);
+
 int idx_topk_chunks_for_test(int rows, int top_k, int64_t max_keys, int sms) {
     return top_chunks_for_sms(rows, top_k, max_keys, sms);
+}
+
+size_t idx_topk_chunk_bytes_for_test(int rows, int top_k, int chunks) {
+    return topk_chunk_bytes(rows, top_k, chunks);
 }
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
@@ -731,12 +744,15 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     if (rows <= 0 || top_k <= 0 || max_keys < kTopChunkMinKeys) return 0;
-    // The call may run fewer rows than the allocation's maximum: size for the largest chunk plan a row count up to `rows`
-    // can take, so narrower calls still fit the same scratch.
+    // Runtime calls may use any max_keys <= the allocation's context and fewer rows than `rows`; bound every chunk count
+    // top_chunks_for_sms can return after its budget clamp, not just the plan for this exact max_keys.
     const int sms = multiprocessors(nullptr);
+    const int64_t requested = (max_keys + kTopChunkKeys - 1) / kTopChunkKeys;
+    const int max_chunks = (int) std::min<int64_t>(requested, kTopMaxChunks);
+    if (max_chunks < 2) return 0;
     size_t worst = 0;
-    for (int r = 1; r <= rows; ++r) {
-        const int chunks = top_chunks_for_sms(r, top_k, max_keys, sms);
+    for (int r = 1; r <= rows && r < sms; ++r) {
+        const int chunks = top_chunks_budget_cap(r, top_k, max_chunks);
         if (chunks >= 2) worst = std::max(worst, topk_chunk_bytes(r, top_k, chunks));
     }
     return worst;

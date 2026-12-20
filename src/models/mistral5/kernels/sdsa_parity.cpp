@@ -19,6 +19,7 @@
 
 namespace basalt::models::mistral5 {
 int idx_topk_chunks_for_test(int rows, int top_k, int64_t max_keys, int sms);
+size_t idx_topk_chunk_bytes_for_test(int rows, int top_k, int chunks);
 }
 
 namespace {
@@ -476,6 +477,103 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
     }
 }
 
+void test_idx_topk_scratch_bounds(cudaStream_t st) {
+    (void) st;
+    constexpr int kTop = 2048;
+    constexpr int64_t kContext = 1 << 20;
+    int dev = 0, sms = 0;
+    ck(cudaGetDevice(&dev), "get current device");
+    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "device SMs");
+    if (sms < 1) sms = 1;
+    std::vector<int64_t> mks;
+    for (int k = 13; k <= 20; ++k) mks.push_back((int64_t) 1 << k);
+    for (const int64_t mk : std::vector<int64_t>{8193, 100000, 131072, 253952, 262144, 300000, 524288, (int64_t) 1 << 20})
+        mks.push_back(mk);
+    const int rows_list[] = {1, 2, 16, 32, 64, 128, 256, 512, 1024};
+    for (const int rows : rows_list) {
+        const size_t alloc_ctx = idx_topk_scratch_bytes(rows, kTop, kContext);
+        for (int chunks = 2; chunks < 64; ++chunks)
+            expect(idx_topk_chunk_bytes_for_test(rows, kTop, chunks) <=
+                       idx_topk_chunk_bytes_for_test(rows, kTop, chunks + 1),
+                   "topk_chunk_bytes is monotonic in chunks");
+        for (const int runtime_rows : rows_list) {
+            if (runtime_rows > rows) continue;
+            for (const int64_t mk : mks) {
+                const int chunks = idx_topk_chunks_for_test(runtime_rows, kTop, mk, sms);
+                if (chunks < 2) continue;
+                const size_t cand_count = (size_t) runtime_rows * chunks * kTop * sizeof(uint64_t) +
+                                          (size_t) runtime_rows * chunks * sizeof(int);
+                const size_t listed = (cand_count + 255u) & ~(size_t) 255u;
+                const size_t groups = (size_t) (chunks + 7) / 8;
+                const size_t total = chunks <= 8 ? cand_count
+                                                 : listed + (size_t) runtime_rows * groups * kTop * sizeof(uint64_t) +
+                                                       (size_t) runtime_rows * groups * sizeof(int);
+                char msg[192];
+                std::snprintf(msg, sizeof(msg), "scratch bytes match kernel offsets (runtime_rows=%d chunks=%d)",
+                              runtime_rows, chunks);
+                expect(idx_topk_chunk_bytes_for_test(runtime_rows, kTop, chunks) == total, msg);
+                std::snprintf(msg, sizeof(msg),
+                              "context scratch covers runtime rows=%d mk=%lld chunks=%d (alloc rows=%d)",
+                              runtime_rows, (long long) mk, chunks, rows);
+                expect(alloc_ctx >= total, msg);
+                std::snprintf(msg, sizeof(msg),
+                              "own-context scratch covers runtime rows=%d mk=%lld chunks=%d",
+                              runtime_rows, (long long) mk, chunks);
+                expect(idx_topk_scratch_bytes(runtime_rows, kTop, mk) >= total, msg);
+            }
+        }
+    }
+}
+
+void test_idx_topk_context_scratch(cudaStream_t st) {
+    constexpr int kTop = 2048;
+    constexpr int64_t kContext = 1 << 20;
+    struct Shape {
+        int rows;
+        int64_t max_keys;
+    };
+    const Shape shapes[] = {{16, 262144}, {16, 524288}, {64, 131072}};
+    for (const Shape& sh : shapes) {
+        const int64_t ld = sh.max_keys + 4;
+        std::vector<float> h_sc((size_t) sh.rows * ld);
+        std::mt19937 rng(1200 + sh.rows + (unsigned) sh.max_keys);
+        std::uniform_real_distribution<float> dist(-10.f, 10.f);
+        for (float& x : h_sc) x = dist(rng);
+        float* d_sc = dev(h_sc);
+        int32_t* d_pos = dev(std::vector<int32_t>((size_t) sh.rows, (int32_t) (sh.max_keys - 1)));
+        int32_t* d_sel = zeros<int32_t>((size_t) sh.rows * kTop);
+        const size_t need = idx_topk_scratch_bytes(sh.rows, kTop, kContext);
+        constexpr size_t kGuard = 4096;
+        uint8_t* d_scr = nullptr;
+        ck(cudaMalloc((void**) &d_scr, need + kGuard), "malloc context scratch");
+        ck(cudaMemset(d_scr, 0, need + kGuard), "memset context scratch");
+        idx_topk(d_sc, ld, d_pos, sh.rows, kTop, sh.max_keys, d_sel, d_scr, st);
+        ck(cudaStreamSynchronize(st), "idx_topk context scratch");
+        std::vector<uint8_t> guard(kGuard);
+        ck(cudaMemcpy(guard.data(), d_scr + need, kGuard, cudaMemcpyDeviceToHost), "guard copy");
+        bool clean = true;
+        for (uint8_t b : guard) clean = clean && b == 0;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "context scratch guard clean (rows=%d max_keys=%lld)",
+                      sh.rows, (long long) sh.max_keys);
+        expect(clean, msg);
+        const auto got = host(d_sel, (size_t) sh.rows * kTop);
+        bool ok = true;
+        for (int r = 0; r < sh.rows; ++r) {
+            const auto ref = cpu_topk_ref(h_sc.data() + (size_t) r * ld, sh.max_keys, kTop);
+            for (int i = 0; i < kTop; ++i)
+                if (got[(size_t) r * kTop + i] != ref[(size_t) i]) {
+                    ok = false;
+                    break;
+                }
+        }
+        std::snprintf(msg, sizeof(msg), "context scratch exact match (rows=%d max_keys=%lld)",
+                      sh.rows, (long long) sh.max_keys);
+        expect(ok, msg);
+        for (void* p : {(void*) d_sc, (void*) d_pos, (void*) d_sel, (void*) d_scr}) cudaFree(p);
+    }
+}
+
 void test_idx_topk_chunking(cudaStream_t st) {
     constexpr int kTop = 2048;
     expect(idx_topk_scratch_bytes(4, kTop, 8192) == 0, "idx_topk_scratch_bytes: one chunk needs no scratch");
@@ -897,6 +995,8 @@ int main(int argc, char** argv) {
     test_idx_scores_depth(st, do_bench);
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
+    test_idx_topk_scratch_bounds(st);
+    test_idx_topk_context_scratch(st);
     test_idx_topk_chunking(st);
     test_attend_and_q8_parity(st);
     if (do_bench) {
