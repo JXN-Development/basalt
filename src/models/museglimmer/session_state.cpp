@@ -168,6 +168,104 @@ void Session::kv_trim(int64_t positions) {
     }
 }
 
+// The conversation's per-position cells (the global layers' full cells and the window rings) leave the slot's
+// addresses and stay in the card's KV pool: the pool keeps counting their bytes, and another slot maps the same pages
+// back later. The fixed region (logits and drafter rings) is not detached and stays mapped for running_state.
+model::Result Session::detach_vram_cells(core::VramCells& out, int64_t positions) {
+    if (stale_) return stale();
+    if (pooled_.empty() || pooled_[0].empty() || positions <= 0 || positions > m_.context() || positions > pooled_[0].backed())
+        return {model::Status::Error, "museglimmer: positions past the backed caches"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        out = {};
+        return {model::Status::Error, "museglimmer: the session stream failed"};
+    }
+    if (!split_sync()) {
+        out = {};
+        return {model::Status::Error, "museglimmer: a card's stream failed"};
+    }
+    graphs_.clear();
+    direct_.clear();
+    split_graphs_.clear();
+    out = {};
+    out.positions = positions;
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        std::string e;
+        if (!pooled_[(size_t) c].detach_cells(positions, out, m_.kv_pool(c), e)) {
+            // Put back what earlier cards already detached.
+            size_t at = 0;
+            for (int p = 0; p < c; ++p) {
+                bool refused = false;
+                std::string ignored;
+                uint64_t taken = 0;
+                pooled_[(size_t) p].attach_cells(out, at, positions, m_.kv_pool(p), stream_, refused, ignored, 0, &taken);
+            }
+            out = {};
+            return {model::Status::Error, "museglimmer: " + e};
+        }
+    }
+    draft_reset(0);
+    return {};
+}
+
+model::Result Session::attach_vram_cells(core::VramCells& in, int64_t positions) {
+    if (pooled_.empty() || positions <= 0 || positions > m_.context())
+        return {model::Status::Error, "museglimmer: positions past the context"};
+    if (in.positions != positions)
+        return {model::Status::Error, "museglimmer: the detached cells hold another conversation extent"};
+    const int cards = m_.cut().cards();
+    std::vector<char> fixed_before((size_t) cards, 0);
+    for (int c = 0; c < cards; ++c)
+        fixed_before[(size_t) c] = pooled_[(size_t) c].backing() > pooled_[(size_t) c].cell_backing();
+    size_t at = 0;
+    int attached = 0;
+    const auto rollback = [&](int attempted) {
+        core::VramCells back;
+        std::string ignored;
+        for (int p = 0; p < attached; ++p) pooled_[(size_t) p].detach_cells(positions, back, m_.kv_pool(p), ignored);
+        for (size_t k = 0; k < back.arrays.size() && k < in.arrays.size(); ++k)
+            in.arrays[k] = std::move(back.arrays[k]);
+        for (int p = 0; p <= attempted && p < cards; ++p)
+            if (!fixed_before[(size_t) p]) pooled_[(size_t) p].trim(0, m_.kv_pool(p));
+    };
+    for (int c = 0; c < cards; ++c) {
+        bool refused = false;
+        std::string e;
+        uint64_t taken = 0;
+        if (!pooled_[(size_t) c].attach_cells(in, at, positions, m_.kv_pool(c), stream_, refused, e, 0, &taken)) {
+            rollback(c);
+            return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + e};
+        }
+        ++attached;
+    }
+    if (at != in.arrays.size()) {
+        rollback(cards - 1);
+        return {model::Status::Error, "museglimmer: the detached cells hold other caches than the session"};
+    }
+    stale_ = false;
+    return {};
+}
+
+void Session::release_vram_cells(core::VramCells& in) {
+    if (in.empty()) return;
+    size_t at = 0;
+    for (int c = 0; c < m_.cut().cards(); ++c) pooled_[(size_t) c].release_cells(in, at, m_.kv_pool(c));
+    in = {};
+}
+
+bool Session::kv_back_room(int64_t positions) const {
+    if (positions <= 0) return true;
+    if (positions > m_.context()) return false;
+    if (pooled_.empty()) return false;
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        if (pk.growth(want) > shared.pool.free()) return false;
+    }
+    return true;
+}
+
 std::string Session::kv_pool_line() const {
     if (pooled_.empty() || pooled_[0].empty()) return {};
     uint64_t free = 0, budget = 0, backing = 0;
@@ -180,6 +278,22 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
                   (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pooled_.empty() || pooled_[0].empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    std::vector<core::KvCardNeed> cards;
+    cards.reserve((size_t) m_.cut().cards());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards.push_back({want > pk.backed() ? pk.growth(want) : 0, shared.pool.free(), other->pooled_[(size_t) c].pool_held()});
+    }
+    return core::kv_pool_fits_after(cards.data(), cards.size());
 }
 
 std::vector<Session::CardKv> Session::kv_by_card() const {

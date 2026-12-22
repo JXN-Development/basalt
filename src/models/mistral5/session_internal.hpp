@@ -38,15 +38,19 @@ constexpr int kGridRows = 16384;
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
     int R = 0;
+    bool prompt = false;
+    // Only a prompt chunk owns the prompt products. Wide verification always uses decode kernels.
+    bool prompt_rows(int rows) const { return prompt && rows > kRows; }
     float *streams = nullptr;                                   // [R][kStreams][E]
     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
-    float *go = nullptr, *gn = nullptr;                         // [R][gdp out]
+    float* go = nullptr;                                        // [R][gdp out]
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
+    void* xp = nullptr;                                         // xq repacked for a batch window's products (a batch window of more than kRows rows)
     float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
     int32_t* ids = nullptr;
     void* exq = nullptr;
@@ -62,8 +66,10 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
-/// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
+struct PromptBuffers;
+/// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
+uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
@@ -84,13 +90,13 @@ struct Drafts {
     bool synced = false;   // the batch's one sync already ran (draft_batch_wait)
 };
 
-/// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
+/// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
-    float* lp = nullptr;          // row_logprobs' scratch of kRows rows
+    float* lp = nullptr;          // row_logprobs' scratch for a session window
     Work w;
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
@@ -120,7 +126,7 @@ struct BatchScratch {
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err);
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err);
 
 class Session final : public model::BatchSession {
 public:
@@ -141,9 +147,16 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
-    int max_verify_window() const override { return kRows; }
+    int max_verify_window() const override { return w_.R; }
+    int max_lookup_window() const override {
+        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+    }
+    int window_limit(int64_t pos) const override {
+        // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
+        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+    }
     bool copy_drafts() const override { return true; }
-    std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
@@ -153,14 +166,19 @@ public:
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_trim(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
     bool vram_cells_supported() const override { return true; }
     model::Result detach_vram_cells(core::VramCells& out, int64_t positions) override;
     model::Result attach_vram_cells(core::VramCells& in, int64_t positions) override;
     void release_vram_cells(core::VramCells& in) override;
     bool kv_back_room(int64_t positions) const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
@@ -225,9 +243,6 @@ private:
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp, int active_rows);
-    /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
-    /// the window kernels at any count, each row bitwise what it is alone).
-    bool prompt_rows(int rows) const { return rows > kRows && segs_.empty(); }
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
@@ -242,15 +257,15 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
-    bool take_back(std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
-    void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
+    /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
+    void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
-    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
+    void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool paced = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -261,9 +276,8 @@ private:
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
-    void decode_own(Work& w, const MoeWeights& mw, int rows);
+    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
@@ -271,9 +285,10 @@ private:
     bool prompt_end(std::string& err);
     bool release_prompt(std::string& err);
     void flush_draft_ctx();
-    void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
+    void window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
+                        bool* compact = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     /// The MTP caches of the rows staged in w.io (`w.io[0..rows)` tokens, `w.io[w.R..)` positions), with h in w.xa.
@@ -300,7 +315,7 @@ private:
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
-    // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
+    // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][record stride][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
@@ -308,15 +323,15 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape and gs_ parity: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
-    float* logits_ = nullptr;                // [kRows][V]
+    float* logits_ = nullptr;                // [w_.R][V]
     float* lp_ = nullptr;
-    float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
-    float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
+    float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states
+    float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
-    int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
+    int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};

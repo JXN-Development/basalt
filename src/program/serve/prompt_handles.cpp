@@ -14,6 +14,18 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
 std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
+    int64_t media_start = -1;
+    if (media) {
+        const int64_t vpad = o.video_pad_id;
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            if (prompt[i] == o.image_pad_id || (vpad >= 0 && prompt[i] == vpad)) {
+                media_start = (int64_t) i;
+                break;
+            }
+        }
+    }
+    const bool pad_found = media_start >= 0;
+    const bool respell = (!media || pad_found) && text_tokenizer_note.empty();
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
@@ -21,19 +33,22 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         const int64_t n = (int64_t) prompt.size();
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
-                                   !media && text_tokenizer_note.empty(), bytes);
+                                   respell, media_start, bytes);
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
         // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
-        // inside what the slot's ids share, so a system prompt both conversations start with names neither.
+        // inside what the slot's ids share, so a system prompt both conversations start with names neither.  For a
+        // media prompt a checkpoint ending past the first picture may stand for other image content, so it does not
+        // match; without a pad id the conservative id-only behavior stays.
         const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
-            if (cl > match && cl <= shared && cl < n &&
+            if (cl > match && cl <= shared && cl < n && (!pad_found || cl <= media_start) &&
                 basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
                 match = cl;
         }
         out[b].match = match;
-        out[b].turn = !media && match > 0 && match < out[b].held &&
+        const bool turn_before_media = !media || (pad_found && match <= media_start);
+        out[b].turn = turn_before_media && match > 0 && match < out[b].held &&
                       (basalt::core::conversation_keeps_latest_turn(cks, match) ||
                        basalt::core::conversation_keeps_anchor(cks, match));
     }
@@ -74,7 +89,21 @@ void Runtime::prompt_command(const std::string& cmd) {
     const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
     if (cmd.rfind("PFREE ", 0) == 0) {
         std::lock_guard<std::mutex> lk(gent_mu);
-        prompts.erase(handle);
+        const auto it = prompts.find(handle);
+        // A read that gave way waits in its slot for the request holding `partial_owner`. Once that prompt is freed the
+        // request has gone, unless it holds the same prompt again under a new handle (after a wait for KV room) and
+        // the read waits for that one. Else the part read stays as the slot's idle conversation, for the pool to take.
+        for (BSlot& sl : bs) {
+            if (!sl.partial || sl.partial_owner == 0 || sl.partial_owner != handle) continue;
+            auto again = prompts.end();
+            if (it != prompts.end())
+                again = std::find_if(prompts.begin(), prompts.end(), [&](const auto& p) {
+                    return p.first != handle && p.second.media == it->second.media && p.second.ids == it->second.ids;
+                });
+            if (again != prompts.end()) sl.partial_owner = again->first;
+            else sl.end_partial();
+        }
+        if (it != prompts.end()) prompts.erase(it);
         return;
     }
     HeldPrompt p;

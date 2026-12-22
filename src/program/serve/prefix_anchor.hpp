@@ -151,14 +151,21 @@ bool spells_the_prompt(const int32_t* prompt, int64_t n, const int32_t* held, in
 /// conversation goes on as this prompt (its reply the client sent back, cut into other pieces - `meet_held`, or the
 /// bytes of its tail spelling the prompt's; `shared` is the ids the two share), else 0 - two conversations that share
 /// a system prompt continue nothing of each other.  Never the prompt's last token, which starts the first window.
+/// `media_start` is the index of the prompt's first media pad token (`-1` = no media restriction): an exact prefix
+/// always stands, but a respelled held prefix or spelling fallback may not end past it.
 template <class Bytes>
 int64_t slot_cover(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, int64_t shared, bool respell,
-                   Bytes bytes) {
+                   int64_t media_start, Bytes bytes) {
     if (n <= 0 || h <= 0) return 0;
     const HeldMeet m = meet_held(prompt, n, held, h, respell, bytes);
-    if (m.held > 0) return std::min(m.held, n - 1);
+    if (m.held > 0) {
+        if (!m.exact && media_start >= 0 && m.resume > media_start) return 0;
+        return std::min(m.held, n - 1);
+    }
     if (shared >= n) return n - 1;                          // the prompt is the start of the slot's conversation
-    if (respell && shared > 0 && spells_the_prompt(prompt, n, held, h, shared, bytes)) return std::min(shared, n - 1);
+    if (respell && shared > 0 && (media_start < 0 || shared <= media_start) &&
+        spells_the_prompt(prompt, n, held, h, shared, bytes))
+        return std::min(shared, n - 1);
     return 0;
 }
 

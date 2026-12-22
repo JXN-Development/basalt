@@ -84,6 +84,23 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    {   // a large single-shot grow (e.g. a slot's first prompt of 150k+ tokens) must still trim cleanly when a shorter
+        // prompt arrives, both with default step_granules and with PooledKv's step_granules=1
+        ElasticArray big;
+        check(big.open(gran * 32, err, 1), "open single-granule array for single-shot grow + partial trim");
+        check(big.ensure(gran * 24, 0, err) && big.backed() == gran * 24, "single-shot grow backs 24 granules");
+        std::vector<uint8_t> keep(gran * 4);
+        for (uint64_t i = 0; i < keep.size(); ++i) keep[i] = pattern(i + 19);
+        check(cudaMemcpy(big.data(), keep.data(), keep.size(), cudaMemcpyHostToDevice) == cudaSuccess, "write retained prefix");
+        big.trim(gran * 4);
+        check(big.backed() == gran * 4, "partial trim after single-shot grow releases tail extents");
+        check(read(big, 0, gran * 4) == keep, "partial trim preserves retained prefix bytes");
+        check(big.ensure(gran * 12, 0, err) && big.backed() == gran * 12, "regrow after single-shot partial trim succeeds");
+        const std::vector<uint8_t> regrown = read(big, gran * 4, gran * 12);
+        bool regrown_zero = !regrown.empty();
+        for (uint8_t b : regrown) regrown_zero = regrown_zero && b == 0;
+        check(regrown_zero, "regrown bytes after single-shot partial trim are zero");
+    }
     // with a KV floor held: the pages come from the reservoir (free VRAM does not move below the floor), are zeroed again on
     // reuse, and a trim gives them back to the floor first
     {
@@ -214,6 +231,88 @@ int main() {
         a.trim(0, shared);
         b.trim(0, shared);
         check(shared.pool.taken() == 0 && shared.pool.free() == kBudget, "both slots give their fixed regions back");
+    }
+    {   // a session with unmapped bytes: back counts them, a cell detach gives them back while keeping the cell bytes
+        // counted, and the next slot's attach retakes them
+        basalt::core::SharedKvPool shared;
+        constexpr uint64_t kBudget = 1ull << 40;
+        shared.pool.set_budget(kBudget);
+        check(shared.reservoir.open(gran, scarce), "open the unmapped detach test's reservoir");
+        left = 1 << 20;
+        const uint64_t per_cell = gran / 4;   // one granule per four positions
+        const uint64_t unmapped = 2 * gran;
+        basalt::core::PooledKv a;
+        uint8_t* const cell_a = static_cast<uint8_t*>(a.add(per_cell, 8, err));
+        check(cell_a != nullptr && a.add_fixed(gran, err) != nullptr, "an unmapped slot's fixed region and cell cache");
+        a.set_unmapped(unmapped);
+        bool refused = false;
+        check(a.back(4, shared, nullptr, refused, err) && a.backed() == 4, "back four positions with unmapped bytes");
+        check(shared.pool.taken() == 4 * gran && a.cell_backing() == gran && a.fixed_bytes() == gran &&
+                  a.pool_held() == 4 * gran, "the pool counts the cells, the fixed region and the unmapped bytes");
+        basalt::core::VramCells cells;
+        check(a.detach_cells(4, cells, shared, err) && cells.bytes == gran && cells.arrays.size() == 1 &&
+                  cells.arrays[0].per_cell == per_cell, "the unmapped slot's cells detach into a VRAM record");
+        check(shared.pool.taken() == 2 * gran, "the detach returns the unmapped bytes and keeps the cell bytes counted");
+        check(a.cell_backing() == 0 && a.backing() == gran, "the unmapped slot keeps its fixed region and no cells");
+        basalt::core::PooledKv b;
+        uint8_t* const cell_b = static_cast<uint8_t*>(b.add(per_cell, 8, err));
+        check(cell_b != nullptr && b.add_fixed(gran, err) != nullptr, "the second unmapped slot's caches");
+        b.set_unmapped(unmapped);
+        size_t at = 0;
+        bool attach_refused = false;
+        uint64_t taken = 0;
+        check(b.attach_cells(cells, at, 4, shared, nullptr, attach_refused, err, 0, &taken) && at == 1 &&
+                  taken == 3 * gran, "the second unmapped slot maps the cells and retakes its fixed and unmapped bytes");
+        cells = {};
+        check(shared.pool.taken() == 5 * gran && b.backing() == 2 * gran && b.cell_backing() == gran,
+              "the attach counts the unmapped bytes once beside the detached cells");
+        basalt::core::VramCells again;
+        check(b.detach_cells(4, again, shared, err) && again.bytes == gran && shared.pool.taken() == 3 * gran,
+              "the second slot's detach returns its unmapped bytes again");
+        at = 0;
+        const uint64_t released = b.release_cells(again, at, shared);
+        check(released == gran && again.arrays[0].extents.empty() && shared.pool.taken() == 2 * gran,
+              "releasing the second record gives its cell bytes back once");
+        a.trim(0, shared);
+        b.trim(0, shared);
+        check(shared.pool.taken() == 0 && shared.pool.free() == kBudget, "both unmapped slots give their fixed regions back");
+    }
+    {   // PooledKv::fits_after: two sessions over one pool (fixed state + unmapped reservation + cells)
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(10 * gran);
+        basalt::core::PooledKv a, b;
+        check(a.add(gran, 16, err) != nullptr && a.add_fixed(gran, err) != nullptr, "session a");
+        check(b.add(gran, 16, err) != nullptr && b.add_fixed(gran, err) != nullptr, "session b");
+        a.set_unmapped(gran);
+        b.set_unmapped(gran);
+        bool refused = false;
+        // a holds 4 cells + 1 fixed + 1 unmapped = 6 granules (4 free)
+        check(a.back(4, shared, nullptr, refused, err) && a.pool_held() == 6 * gran, "a backs 6 granules");
+        check(b.pool_held() == 0 && shared.pool.free() == 4 * gran, "b holds nothing, 4 granules free");
+        // b needs 2 cells + 1 fixed + 1 unmapped = 4 granules: fits now (-1, not pool-limited)
+        check(b.fits_after(2, shared, a) == -1, "b already fits in free room");
+        // b needs 5 cells + 1 fixed + 1 unmapped = 7 granules: refused beside a, fits once a leaves (4 + 6 = 10 >= 7)
+        check(!b.back(5, shared, nullptr, refused, err) && refused, "b refused beside a");
+        check(b.fits_after(5, shared, a) == 1, "b fits once a leaves");
+        // b needs 9 cells + 1 fixed + 1 unmapped = 11 granules: still short even once a leaves (10 < 11)
+        check(b.fits_after(9, shared, a) == 0, "b still short even after a leaves");
+        a.trim(0, shared);
+        check(a.pool_held() == 0 && shared.pool.free() == 10 * gran, "a leaves pool");
+        check(b.back(5, shared, nullptr, refused, err), "b backs after a leaves");
+        b.trim(0, shared);
+    }
+    {   // ElasticArray::reclaimable(keep) matches what trim(keep) actually releases
+        ElasticArray e;
+        check(e.open(gran * 8, err, 1) && e.ensure(gran * 2, 0, err) && e.ensure(gran * 5, 0, err) && e.backed() == 5 * gran,
+              "open two extents totaling 5 granules");
+        check(e.reclaimable(0) == 5 * gran, "reclaimable(0) is full backing");
+        check(e.reclaimable(2 * gran) == 3 * gran, "reclaimable(2 granules) leaves the first extent");
+        check(e.reclaimable(5 * gran) == 0, "reclaimable(backed) is 0");
+        const uint64_t before = e.backed();
+        e.trim(2 * gran);
+        check(before - e.backed() == 3 * gran && e.reclaimable(2 * gran) == 0, "trim(2 granules) matches reclaimable");
+        e.trim(0);
+        check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
     }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);

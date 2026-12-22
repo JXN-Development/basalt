@@ -147,6 +147,7 @@ public:
     bool attach_cells(core::VramCells& in, size_t& at, int64_t positions, std::string& err);
     uint64_t release_cells(core::VramCells& in, size_t& at);
     uint64_t backing_bytes() const;
+    uint64_t pool_held_bytes() const;
     bool out_of_memory() const;
     bool usable() const;
 

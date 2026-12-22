@@ -34,10 +34,10 @@ std::string_view bytes(int32_t id) {
 HeldMeet meet(const Ids& prompt, const Ids& held, bool respell = true) {
     return meet_held(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size(), respell, bytes);
 }
-int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
+int64_t cover(const Ids& prompt, const Ids& held, bool respell = true, int64_t media_start = -1) {
     return slot_cover(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size(),
                       shared_start(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size()),
-                      respell, bytes);
+                      respell, media_start, bytes);
 }
 }  // namespace
 
@@ -175,6 +175,19 @@ int run_prefix_anchor_test() {
         check(cover({10, 11, 3}, {10, 11, 3, 4}) == 2, "nor does one holding more of the conversation");
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
+    }
+    {   // respelling stops at the prompt's first media pad, but an exact prefix always stands
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 12, 6};
+        check(cover(prompt, held, true, 5) == 4,
+              "a respelled held reply meets a later-image prompt when the pad is at or after resume");
+        check(cover(prompt, held, true, 3) == 4, "a pad at the resume boundary still lets the respell stand");
+        check(cover(prompt, held, true, 2) == 0, "a respelled reply does not meet past a pad before resume");
+        check(cover({10, 11, 12, 6}, {10, 11, 12}, true, 2) == 3, "an exact prefix stands even past the media start");
+    }
+    {   // the spelling fallback stops at the media pad too
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3};
+        check(cover(prompt, held, true, 2) == 2, "the spelling fallback covers up to the media boundary");
+        check(cover(prompt, held, true, 1) == 0, "the spelling fallback does not cover past the media boundary");
     }
     {   // a conversation parked in the RAM cache with a reply in the model's pieces: the cache matches by ids, so the
         // canonical prompt reaches it only through the root; respelled against the parked live ids it reaches them all

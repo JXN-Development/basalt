@@ -346,6 +346,8 @@ public:
     model::Result attach_vram_cells(core::VramCells& in, int64_t positions) override;
     void release_vram_cells(core::VramCells& in) override;
     bool kv_back_room(int64_t positions) const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
     void kv_room_take() override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;

@@ -97,6 +97,9 @@ int main(int argc, char** argv) {
                                      out + (size_t) l * pairs * LT, s, gy);
         }
     };
+    // Rows share experts. The grouped kernels read a weight once for all its entries.
+    std::sort(ids.begin(), ids.end());
+    const int used = (int) (std::unique(ids.begin(), ids.end()) - ids.begin());
     for (const int64_t gy : gys) {
         cudaGraph_t g;
         cudaGraphExec_t ge;
@@ -121,9 +124,9 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(ho.data(), out, ho.size() * 4, cudaMemcpyDeviceToHost));
         uint64_t hash = 1469598103934665603ull;
         for (uint32_t v : ho) hash = (hash ^ v) * 1099511628211ull;
-        const double us = 1000.0 * ms / iters / NL, mb = (double) nexp * L.bytes / 1e6;
+        const double us = 1000.0 * ms / iters / NL, mb = (double) used * L.bytes / 1e6;
         std::printf("rows %d gy %lld groups %d: %.2f us a layer (%d experts, %.1f MB: %.0f GB/s), outputs fnv %016llx\n",
-                    rows, (long long) gy, hng[0], us, nexp, mb, mb * 1e3 / us, (unsigned long long) hash);
+                    rows, (long long) gy, hng[0], us, used, mb, mb * 1e3 / us, (unsigned long long) hash);
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
         cudaGraphExecDestroy(ge);

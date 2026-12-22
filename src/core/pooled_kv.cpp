@@ -197,10 +197,6 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
 bool PooledKv::detach_cells(int64_t positions, VramCells& out, SharedKvPool& shared, std::string& err) {
     (void) positions;
     if (arrays_.empty()) return true;
-    if (unmapped_ != 0) {
-        err = "detaching cells with unmapped graph bytes is not supported";
-        return false;
-    }
     const size_t first = out.arrays.size();
     for (size_t i = 0; i < arrays_.size(); ++i) {
         if (cell_[i] == 0) continue;
@@ -222,6 +218,12 @@ bool PooledKv::detach_cells(int64_t positions, VramCells& out, SharedKvPool& sha
         out.arrays.push_back(std::move(a));
     }
     backed_ = 0;
+    // The window graphs the unmapped bytes count for are gone: give them back, and back()/attach_cells() retake them.
+    if (unmapped_taken_) {
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        shared.pool.give(unmapped_);
+        unmapped_taken_ = false;
+    }
     return true;
 }
 
@@ -322,6 +324,20 @@ uint64_t PooledKv::backing() const {
     uint64_t n = 0;
     for (const auto& a : arrays_) n += a->backed();
     return n;
+}
+
+uint64_t PooledKv::pool_held() const {
+    if (backed_ <= 0) return 0;
+    uint64_t n = unmapped_;
+    for (const auto& a : arrays_) n += a->reclaimable(0);
+    return n;
+}
+
+int PooledKv::fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const {
+    if (arrays_.empty()) return -1;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    const KvCardNeed card{positions > backed_ ? growth(positions) : 0, shared.pool.free(), freed.pool_held()};
+    return kv_pool_fits_after(&card, 1);
 }
 
 uint64_t PooledKv::cell_backing() const {

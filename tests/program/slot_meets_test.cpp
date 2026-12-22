@@ -1,6 +1,7 @@
 // tests/program/slot_meets_test.cpp - Runtime::slot_meets and SlotMeet::turn (CPU only):
 // a text prompt that keeps the latest kTurnEnd checkpoint below what a slot holds marks :turn;
-// media prompts, full matches, root-only matches and checkpoints past the match do not.
+// media prompts mark :turn only before their first pad token, checkpoints there must end at or before it,
+// and media prompts without a pad id, full matches, root-only matches and checkpoints past the match do not.
 #include "state.hpp"
 
 #include <cstdio>
@@ -108,6 +109,87 @@ void test_slot_meets_turn() {
     CHECK(mf[0].match == 6 && mf[0].held == 6 && !mf[0].turn);
 }
 
+void test_slot_meets_media_pad() {
+    basalt::program::CommonOptions opts{};
+    opts.image_pad_id = 12;
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    rt.bs.resize(3);
+
+    // Slot 0: root=2, turn=4
+    rt.bs[0].cached = true;
+    rt.bs[0].ids = {1, 2, 3, 4, 5, 6};
+    rt.bs[0].checks = {
+        make_cp(ConvCheckpoint::kRoot, {1, 2}),
+        make_cp(ConvCheckpoint::kTurnEnd, {1, 2, 3, 4}),
+    };
+
+    // Slot 1: a turn checkpoint that ends past the pad at index 3
+    rt.bs[1].cached = true;
+    rt.bs[1].ids = {1, 2, 3, 12, 4, 6};
+    rt.bs[1].checks = {
+        make_cp(ConvCheckpoint::kRoot, {1, 2}),
+        make_cp(ConvCheckpoint::kTurnEnd, {1, 2, 3, 12, 4}),
+    };
+
+    // Slot 2: a turn checkpoint before the pad, holding the prompt's prefix plus more
+    rt.bs[2].cached = true;
+    rt.bs[2].ids = {1, 2, 3, 12, 4, 6};
+    rt.bs[2].checks = {
+        make_cp(ConvCheckpoint::kRoot, {1}),
+        make_cp(ConvCheckpoint::kTurnEnd, {1, 2}),
+    };
+
+    // (a) Pad at the turn checkpoint boundary (index 4): checkpoint matches and turn=true before the image
+    auto at = rt.slot_meets({1, 2, 3, 4, 12, 9}, /*media=*/true);
+    CHECK(at[0].match == 4 && at[0].held == 6 && at[0].turn);
+
+    // Pad after the turn checkpoint: match and turn stay before the image
+    auto after = rt.slot_meets({1, 2, 3, 4, 9, 12, 5}, /*media=*/true);
+    CHECK(after[0].match == 4 && after[0].held == 6 && after[0].turn);
+
+    // (b) Pad at index 3 before the checkpoint end at 5: the root before the pad matches but the checkpoint
+    // past the pad is blocked, and turn stays false
+    auto past = rt.slot_meets({1, 2, 3, 12, 4, 9}, /*media=*/true);
+    CHECK(past[1].match == 2 && past[1].held == 6 && !past[1].turn);
+
+    // Match past the pad (prompt ends inside slot 2's held ids) does not keep the turn
+    auto over = rt.slot_meets({1, 2, 3, 12, 4}, /*media=*/true);
+    CHECK(over[2].match == 4 && over[2].held == 6 && !over[2].turn);
+}
+
+void test_slot_meets_media_respell() {
+    basalt::program::CommonOptions opts{};
+    opts.image_pad_id = 12;
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    const std::string vocab_json =
+        "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"\\n\\n\":7,\"<sys>\":10,\"hi\":11}";
+    const std::string types = "[1,1,1,1,1,1,1,1,1,1,1,1]";
+    std::string terr;
+    CHECK(rt.text_tokenizer.load(vocab_json, "", types, terr));
+    rt.bs.resize(1);
+    rt.bs[0].cached = true;
+    rt.bs[0].ids = {10, 11, 1, 2};
+    rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {10, 11})};
+
+    // (c) Respelled text reply, pad at index 5 after the resume boundary index 3: match stands
+    auto m = rt.slot_meets({10, 11, 3, 4, 5, 12, 6}, /*media=*/true);
+    CHECK(m[0].match == 4 && m[0].held == 4 && !m[0].turn);
+
+    // Pad at index 2 inside the shared prefix before the reply respell: blocked
+    rt.bs[0].ids = {10, 11, 12, 5, 5};
+    rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {10, 11, 12})};
+    auto blocked = rt.slot_meets({10, 11, 12, 7, 4, 5, 6}, /*media=*/true);
+    CHECK(blocked[0].match == 0 && blocked[0].held == 5 && !blocked[0].turn);
+}
+
 }  // namespace
 
 /// A trim while write_beside reads the checkpoints where they lie waits until the write is over.
@@ -140,6 +222,8 @@ void test_trim_waits_for_read() {
 
 int main() {
     test_slot_meets_turn();
+    test_slot_meets_media_pad();
+    test_slot_meets_media_respell();
     test_trim_waits_for_read();
     if (g_fail) return 1;
     std::printf("slot_meets_test: ok\n");

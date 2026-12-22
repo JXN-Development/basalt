@@ -23,7 +23,7 @@ namespace basalt::core {
 /// serving thread's.
 struct SharedKvPool {
     KvPool pool;
-    std::mutex mu;
+    mutable std::mutex mu;
     /// The pages the sessions' growth takes from (kv_reservoir.hpp): empty unless a floor is held.
     KvReservoir reservoir;
     /// The floor asked on this card (--kv-pool full|N; 0: none) and the room the start leaves it (hold_kv_floor).
@@ -84,10 +84,13 @@ public:
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
     /// Detaches the per-position caches' backing into `out` (their pages stay counted in the KV pool; fixed regions
-    /// stay mapped). The session's caches back no positions afterwards; `attach_cells` maps the pages back.
+    /// stay mapped). A successful detach gives the unmapped bytes (the session's window graphs) back to `shared`, and
+    /// `attach_cells` or `back` retakes them. The session's caches back no positions afterwards; `attach_cells` maps
+    /// the pages back.
     bool detach_cells(int64_t positions, VramCells& out, SharedKvPool& shared, std::string& err);
     /// Maps the detached per-position caches from `in` (from `at` on) under this session's reserved addresses. The
-    /// fixed regions are mapped first when they are not backed (taking only their bytes from the pool).
+    /// fixed regions are mapped first when they are not backed, and unmapped bytes not taken (after a detach or
+    /// trim(0)) are retaken beside them.
     bool attach_cells(VramCells& in, size_t& at, int64_t positions, SharedKvPool& shared, void* stream, bool& refused,
                       std::string& err, uint64_t keep_free = 0, uint64_t* taken = nullptr);
     /// Releases the per-position caches' detached handles of `in` (from `at` on) and gives their bytes back to `shared`.
@@ -103,8 +106,14 @@ public:
     /// The fixed regions' bytes (backed once anything is).
     uint64_t fixed_bytes() const;
     /// Bytes the session takes from the pool's budget while it backs anything, beyond what it maps: device memory it
-    /// allocates otherwise meanwhile (its own window graphs, given back with trim(0)).
+    /// allocates otherwise meanwhile (its own window graphs, given back with trim(0) or a cell detach, retaken by back
+    /// or attach_cells).
     void set_unmapped(uint64_t bytes) { unmapped_ = bytes; }
+    uint64_t unmapped() const { return unmapped_; }
+    /// The bytes trim(0) gives back to the pool: mapped non-plain pages plus unmapped bytes while backed > 0.
+    uint64_t pool_held() const;
+    /// Tri-state pool-fit check (kv_pool_fits_after) for backing `positions` once `freed` leaves via trim(0).
+    int fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const;
     /// The device bytes back(1) maps from nothing: the fixed regions and one allocation step of every cache.
     uint64_t least_backing() const;
     /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).
