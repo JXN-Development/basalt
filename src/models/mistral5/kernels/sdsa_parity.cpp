@@ -919,8 +919,9 @@ void test_attend_and_q8_parity(cudaStream_t st) {
                 }
             }
         };
-        // Check ALL multi-chunk rows (nk > 64) against FP64 for sdsa_attend_rows (strictly < 5e-3)
-        // and row 3 (nk = 2048) against FP64 for both sdsa_attend and sdsa_attend_rows.
+        // Check ALL multi-chunk rows (nk > 64) against FP64 for sdsa_attend_rows (strictly < 5e-3; Nvfp4's coarser
+        // stored codes need 1e-2 on this shape) and row 3 (nk = 2048) against FP64 for both sdsa_attend and
+        // sdsa_attend_rows.
         double max_abs = 0.0, max_rel = 0.0, max_abs_rows = 0.0, max_abs_mc = 0.0, mc_bf16_diff = 0.0;
         for (int r = 0; r < 16; ++r) {
             const int nk_r = std::min(qpos_h[(size_t) r] + 1, kTop);
@@ -958,7 +959,9 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         }
         std::printf("sdsa_attend fp64 parity (fmt=%d, nk=2048): max_abs=%.3e max_rel=%.3e rows_max_abs=%.3e mc_rows_max_abs=%.3e mc_bf16_diff=%.3e\n",
                     (int) fmt, max_abs, max_rel, max_abs_rows, max_abs_mc, mc_bf16_diff);
-        expect(max_abs < 5e-3 && max_rel < 1e-2 && max_abs_rows < 5e-3 && (fmt == KvFmt::Bf16 ? mc_bf16_diff : max_abs_mc) < 5e-3, "sdsa_attend vs fp64 reference");
+        expect(max_abs < 5e-3 && max_rel < 1e-2 && max_abs_rows < 5e-3 &&
+                   (fmt == KvFmt::Bf16 ? mc_bf16_diff : max_abs_mc) < (fmt == KvFmt::Nvfp4 ? 1e-2 : 5e-3),
+               "sdsa_attend vs fp64 reference");
         cudaFree(cache.kv);
     }
 
