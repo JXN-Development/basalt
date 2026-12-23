@@ -752,8 +752,7 @@ Result Session::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv
 Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     clear_drawn();
     std::string err;
-    if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
-    return {};
+    return e_.slot_restore_cells(b_, kv, positions, err);
 }
 
 bool Session::copies_cells() const {
@@ -771,8 +770,7 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     const Session* f = dynamic_cast<const Session*>(&from);
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
     std::string err;
-    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
-    return {};
+    return e_.slot_copy_cells(f->b_, b_, positions, err);
 }
 
 int64_t Session::idle_copy_limit() const {
@@ -824,8 +822,7 @@ Result Session::restore_cells_read(const std::vector<basalt::core::ConversationK
     clear_drawn();
     std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
-    if (!e_.slot_restore_cells_read(b_, shapes, kv, positions, err)) return {Status::Error, err};
-    return {};
+    return e_.slot_restore_cells_read(b_, shapes, kv, positions, err);
 }
 
 Result Session::set_history(const int32_t* tokens, int64_t n) {

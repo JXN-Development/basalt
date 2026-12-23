@@ -1,7 +1,8 @@
 // tests/program/slot_meets_test.cpp - Runtime::slot_meets and SlotMeet::turn (CPU only):
 // a text prompt that keeps the latest kTurnEnd checkpoint below what a slot holds marks :turn;
 // media prompts mark :turn only before their first pad token, checkpoints there must end at or before it,
-// and media prompts without a pad id, full matches, root-only matches and checkpoints past the match do not.
+// a respelled span stands when its media pad runs line up, and media prompts without a pad id, full matches,
+// root-only matches and checkpoints past the match do not.
 #include "state.hpp"
 
 #include <cstdio>
@@ -183,11 +184,20 @@ void test_slot_meets_media_respell() {
     auto m = rt.slot_meets({10, 11, 3, 4, 5, 12, 6}, /*media=*/true);
     CHECK(m[0].match == 4 && m[0].held == 4 && !m[0].turn);
 
-    // Pad at index 2 inside the shared prefix before the reply respell: blocked
+    // A pad in the shared prefix before the reply respell stands: the respelled span carries no media
     rt.bs[0].ids = {10, 11, 12, 5, 5};
     rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {10, 11, 12})};
-    auto blocked = rt.slot_meets({10, 11, 12, 7, 4, 5, 6}, /*media=*/true);
-    CHECK(blocked[0].match == 0 && blocked[0].held == 5 && !blocked[0].turn);
+    auto before = rt.slot_meets({10, 11, 12, 7, 4, 5, 6}, /*media=*/true);
+    CHECK(before[0].match == 5 && before[0].held == 5 && !before[0].turn);
+    // A pad inside the respelled span: bytes that part after it keep the match at the checkpoint
+    rt.bs[0].ids = {10, 11, 1, 2, 12, 5};
+    rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {10, 11})};
+    auto inside = rt.slot_meets({10, 11, 3, 12, 6, 4}, /*media=*/true);
+    CHECK(inside[0].match == 2 && inside[0].held == 6 && !inside[0].turn);
+    // Matching pad runs inside the respelled span stand (the engine checks image identities on restore)
+    rt.bs[0].ids = {10, 11, 1, 2, 12, 6};
+    auto matched = rt.slot_meets({10, 11, 3, 12, 6, 4}, /*media=*/true);
+    CHECK(matched[0].match == 5 && matched[0].held == 6 && !matched[0].turn);
 }
 
 }  // namespace

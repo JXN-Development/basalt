@@ -58,6 +58,11 @@ struct TestRequest final : Request {
     using Request::ids32;
     using Request::n;
     using Request::max_new;
+    using Request::geni;
+    std::vector<int64_t> media_at{};
+    void respell_media_remap(const std::vector<ImgKey>&, const std::vector<ImgKey>& after) override {
+        for (size_t i = 0; i < media_at.size() && i < after.size(); ++i) media_at[i] = after[i].start;
+    }
     Flow prepare_image() override { return Flow::proceed; }
     Flow decode() override { return Flow::proceed; }
     Flow set_sampling() override { return Flow::proceed; }
@@ -80,9 +85,9 @@ struct Harness {
         opts.max_context = 64;
         rt.admit_slot = -1;   // a solo request: the context is the engine's, the answer cap the request's
         rt.admit_backed = backed;
-        // ids 1-11: "a", "b", "ab", "<end>", a newline, "c", "<sys>", "hi" - all ordinary
-        const std::string vocab_json = "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"<sys>\":10,\"hi\":11}";
-        const std::string types = "[1,1,1,1,1,1,1,1,1,1,1,1]";
+        // ids 1-11: "a", "b", "ab", "<end>", a newline, "c", "<sys>", "hi" - all ordinary; 12 is a picture pad
+        const std::string vocab_json = "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"<sys>\":10,\"hi\":11,\"<pad>\":12}";
+        const std::string types = "[1,1,1,1,1,1,1,1,1,1,1,1,3]";
         std::string err;
         if (!rt.text_tokenizer.load(vocab_json, "", types, err)) { std::printf("FAIL tokenizer: %s\n", err.c_str()); ++g_fail; }
         rt.conversations = basalt::core::ConversationCache(1 << 20, 4);
@@ -133,6 +138,66 @@ int main() {
         h.req.respell_prompt();
         CHECK(h.req.n == 5);
         CHECK(h.rt.cur == std::vector<int64_t>({10, 1, 2, 3, 3}));
+    }
+    {   // A picture after the respelled span: the respell stands, and the block and image start shift with the tail.
+        Harness h({10, 11, 3, 4, 5, 12, 6}, 8);
+        h.rt.o.image_pad_id = 12;
+        h.rt.live = {10, 11, 1, 2};
+        h.rt.live_imgs = {};
+        h.rt.req_imgs = {{5, 7}};
+        h.req.media_at = {5};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 8);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5, 12, 6}));
+        CHECK(h.req.media_at == std::vector<int64_t>({6}));
+        CHECK(h.rt.req_imgs.size() == 1 && h.rt.req_imgs[0].start == 6);
+    }
+    {   // A picture before the respelled span with the same identity: the respell stands.
+        Harness h({10, 12, 11, 1, 2, 4, 5}, 9);
+        h.rt.o.image_pad_id = 12;
+        h.rt.live = {10, 12, 11, 3, 4};
+        h.rt.live_imgs = {{1, 7}};
+        h.rt.req_imgs = {{1, 7}};
+        h.req.geni = true;
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 12, 11, 3, 4, 5}));
+    }
+    {   // A picture before the respelled span with another identity is not matched.
+        Harness h({10, 12, 11, 1, 2, 4, 5}, 9);
+        h.rt.o.image_pad_id = 12;
+        h.rt.live = {10, 12, 11, 3, 4};
+        h.rt.live_imgs = {{1, 7}};
+        h.rt.req_imgs = {{1, 8}};
+        h.req.geni = true;
+        h.req.respell_prompt();
+        CHECK(h.req.n == 7);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 12, 11, 1, 2, 4, 5}));
+    }
+    {   // A matching picture inside the respelled span is carried over and moved to the held start.
+        Harness h({10, 11, 3, 12, 6, 4}, 8);
+        h.rt.o.image_pad_id = 12;
+        h.rt.live = {10, 11, 1, 2, 12, 6};
+        h.rt.live_imgs = {{4, 7}};
+        h.rt.req_imgs = {{3, 7}};
+        h.req.media_at = {3};
+        h.req.geni = true;
+        h.req.respell_prompt();
+        CHECK(h.req.n == 7);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 12, 6, 4}));
+        CHECK(h.rt.req_imgs.size() == 1 && h.rt.req_imgs[0].start == 4);
+        CHECK(h.req.media_at == std::vector<int64_t>({4}));
+    }
+    {   // A picture inside the respelled span with another identity refuses it.
+        Harness h({10, 11, 3, 12, 6, 4}, 8);
+        h.rt.o.image_pad_id = 12;
+        h.rt.live = {10, 11, 1, 2, 12, 6};
+        h.rt.live_imgs = {{4, 8}};
+        h.rt.req_imgs = {{3, 7}};
+        h.req.geni = true;
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 12, 6, 4}));
     }
     {   // A stale record: prepare_prompt() zeroes it before admitting, and the base admit_room records nothing,
         // so the record stays zeroed and the respell is refused - not the last request's number.

@@ -242,8 +242,9 @@ public:
         (void) ids; (void) imgs; (void) cvec; (void) index; (void) tokens;
         return false;
     }
-    /// Each detached VRAM conversation's live tokens with no pictures and the wanted control vector.
-    virtual void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+    /// Each detached VRAM conversation's live tokens, its pictures and the wanted control vector.
+    virtual void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&,
+                                                                        const std::vector<ImgKey>&)>& f) const {
         (void) cvec; (void) f;
     }
     virtual bool vram_take(size_t index, VramConversation& out) { (void) index; (void) out; return false; }
@@ -503,9 +504,9 @@ public:
         int64_t held = 0;    ///< the tokens it holds
         bool turn = false;   ///< the prompt keeps the latest turn before any media token, even if the client omitted the reply's thinking
     };
-    /// For a media prompt the prompt's first pad token (`image_pad_id` / `video_pad_id`) bounds both respelling and
-    /// checkpoints (`cl <= media_start`, turn only while `match <= media_start`); without a pad id the id match stays
-    /// and respell/turn are off.  Non-media prompts keep the ungated behavior.
+    /// For a media prompt respelling may not span a pad token (`image_pad_id` / `video_pad_id`), checkpoints stop at
+    /// the first pad (`cl <= media_start`) and the turn only marks while `match <= media_start`; without a pad id the
+    /// id match stays and respell/turn are off.  Non-media prompts keep the ungated behavior.
     std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);

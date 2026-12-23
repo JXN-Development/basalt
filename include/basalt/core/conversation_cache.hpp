@@ -664,7 +664,7 @@ public:
     template <class F>
     void each_live_ids(bool cvec, F&& f) const {
         for (const auto& e : entries_)
-            if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
+            if (e.cvec == cvec && !e.live.ids.empty()) f(e.live.ids, e.live.imgs);
     }
 
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the

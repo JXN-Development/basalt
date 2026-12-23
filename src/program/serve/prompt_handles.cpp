@@ -33,7 +33,7 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         const int64_t n = (int64_t) prompt.size();
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
-                                   respell, media_start, bytes);
+                                   respell, o.image_pad_id, o.video_pad_id, bytes);
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
         // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
         // inside what the slot's ids share, so a system prompt both conversations start with names neither.  For a

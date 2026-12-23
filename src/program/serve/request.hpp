@@ -177,6 +177,14 @@ protected:
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
+    /// Plans how a respelled span `[from, resume)` keeps the request's media blocks: pictures before it must match the
+    /// held ones, pictures inside it must match a held picture (identity, pad id and run length) and move to the held
+    /// position, and pictures after it move by the splice's token difference.  False when any picture cannot be matched.
+    bool respell_media_plan(int64_t from, int64_t resume, int64_t held_size,
+                            const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs,
+                            std::vector<ImgKey>& out) const;
+    /// A respell repositions the prompt's media blocks; a request with media blocks updates them from old to new starts.
+    virtual void respell_media_remap(const std::vector<ImgKey>&, const std::vector<ImgKey>&) {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();

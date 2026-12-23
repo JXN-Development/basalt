@@ -611,85 +611,88 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
     return true;
 }
 
-bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
+basalt::model::Result Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv,
+                                                  int64_t positions, std::string& e) {
     solo_leave(e);
-    if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_running_state: an open commit writes the indexer's rows
+    if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_running_state: an open commit writes the indexer's rows
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
-    if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
+    if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return {Status::Error, e}; }
     if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
-        return false;
+        return r;
     }
-    if (!cards_idle("restoring cells", e)) return false;
+    if (!cards_idle("restoring cells", e)) return {Status::Error, e};
     size_t i = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
-            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e))
+                return {Status::Error, e};
     }
     if (tp.active) {
         basalt::core::SessionState& u = tp_slot_state(b);
         const basalt::core::OnDevice on1(tp.dev);
         for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
-            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e))
+                return {Status::Error, e};
     }
     if (draft_cells()) {   // the draft layer's cells come in through the main sequence, then into the slot's store
         const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
         if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), mg, positions, false, e) ||
             cudaDeviceSynchronize() != cudaSuccess)
-            return false;
+            return {Status::Error, e.empty() ? std::string("restoring cells: device synchronize failed") : e};
         mtp.restored_main(positions, kv.back().held_from);
-        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
+        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return {Status::Error, e};
     }
-    if (!cards_idle("restoring cells", e)) return false;
+    if (!cards_idle("restoring cells", e)) return {Status::Error, e};
     if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
-    return true;
+    return {};
 }
 
 // slot `from`'s cells below `positions` into slot `to`, device to device: the target K/V below a position the slot has
 // passed never changes, so the source may be decoding on.  The pages past `positions` and the indexer's spare row come
 // along with later contents; the checkpoint's running state, mounted after, rewrites the spare row.  The draft layer's
 // store keeps only its last pages: its copy is refused once the source has run past the window (copy_store `held`).
-bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e) {
-    if (from == to) { e = "a slot copies no cells into itself"; return false; }
-    if (draft_cells() && !batch_spec) { e = "the draft layer's cells have no slot stores"; return false; }
+basalt::model::Result Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e) {
+    if (from == to) { e = "a slot copies no cells into itself"; return {Status::Error, e}; }
+    if (draft_cells() && !batch_spec) { e = "the draft layer's cells have no slot stores"; return {Status::Error, e}; }
     if (draft_cells() && !mtp.can_copy_store(from, positions)) {
         e = "mtp: the source sequence's draft window has left its store";
-        return false;
+        return {Status::Error, e};
     }
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
-        return false;
+        return {Status::Error, e};
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
-        return false;
+        return r;
     }
-    if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
+    if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return {Status::Error, e};
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& s = stage_state(k, from);
         const basalt::core::SessionState& t = stage_state(k, to);
-        if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return false; }
+        if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return {Status::Error, e}; }
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; j < t.qsa_alloc; ++j)
             if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
-                return false;
+                return {Status::Error, e};
     }
     if (tp.active) {
         const basalt::core::SessionState& s = tp_slot_state(from);
         const basalt::core::SessionState& t = tp_slot_state(to);
-        if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return false; }
+        if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return {Status::Error, e}; }
         const basalt::core::OnDevice on1(tp.dev);
         for (int64_t j = 0; j < t.qsa_alloc; ++j)
             if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
-                return false;
+                return {Status::Error, e};
     }
-    if (!cards_idle("copying cells", e)) return false;
+    if (!cards_idle("copying cells", e)) return {Status::Error, e};
     if (df_on) dflash2.forget_before(to, positions);
-    return true;
+    return {};
 }
 
 // As slot_save_cells, with readers of the slot's buffers in place of copies.
@@ -717,46 +720,47 @@ bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSo
 }
 
 // As slot_restore_cells, each layer's bytes copied in as the read delivers them.
-bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
-                                        basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e) {
+basalt::model::Result Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
+                                                       basalt::core::ConversationKvRead& kv, int64_t positions,
+                                                       std::string& e) {
     solo_leave(e);
-    if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_restore_cells
+    if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_restore_cells
     basalt::core::SessionState& u = slot_state(b);
     const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
-    if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
+    if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return {Status::Error, e}; }
     if (const Result r = slot_kv_back(b, positions); !r.ok()) {
         e = r.message;
-        return false;
+        return r;
     }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+        return {Status::Error, e};
     }
     std::vector<basalt::core::ConversationKvTarget> to;
     for (int64_t j = 0; j < u.qsa_alloc; ++j) to.push_back({&u.qsa_states[u.qsa_ord0 + j], true});
     // the draft layer's cells come in through the main sequence, then into the slot's store
     if (draft_cells()) {
-        if (!mtp.use_main(e)) return false;
+        if (!mtp.use_main(e)) return {Status::Error, e};
         to.push_back({&mtp.kv_state(), false});
     }
     for (size_t j = 0; j < layers; ++j) {
         std::array<uint64_t, 5> payload{};
         for (int p = 0; p < 5; ++p) payload[(size_t) p] = kv.bytes(j, p);
         if (!basalt::core::conversation_kv_validate(shapes[j], payload, *to[j].state, g, positions, to[j].include_index, e))
-            return false;
+            return {Status::Error, e};
     }
-    if (!basalt::core::conversation_kv_restore(kv, to, g, positions, e)) return false;
+    if (!basalt::core::conversation_kv_restore(kv, to, g, positions, e)) return {Status::Error, e};
     if (draft_cells()) {   // as slot_restore_cells: the main sequence holds the image's cells from its held_from
         mtp.restored_main(positions, shapes.back().held_from);
-        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
+        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return {Status::Error, e};
     }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+        return {Status::Error, e};
     }
     if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
-    return true;
+    return {};
 }
 
 void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {

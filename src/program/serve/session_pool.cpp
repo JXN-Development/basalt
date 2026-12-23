@@ -500,9 +500,10 @@ bool SessionRuntime::vram_match(const std::vector<int32_t>& ids, const std::vect
     return found;
 }
 
-void SessionRuntime::vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+void SessionRuntime::vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&,
+                                                                            const std::vector<ImgKey>&)>& f) const {
     for (const VramConversation& v : vram_convs)
-        if (v.cvec == cvec && v.imgs.empty() && !v.ids.empty()) f(v.ids);
+        if (v.cvec == cvec && !v.ids.empty()) f(v.ids, v.imgs);
 }
 
 bool SessionRuntime::vram_take(size_t index, VramConversation& out) {

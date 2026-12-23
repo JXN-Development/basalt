@@ -11,8 +11,8 @@
 
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::meet_held;
-using basalt::program::serve::respell_before_media;
 using basalt::program::serve::respell_cap;
+using basalt::program::serve::same_media_runs;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
 using basalt::program::serve::splice_held;
@@ -34,10 +34,10 @@ std::string_view bytes(int32_t id) {
 HeldMeet meet(const Ids& prompt, const Ids& held, bool respell = true) {
     return meet_held(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size(), respell, bytes);
 }
-int64_t cover(const Ids& prompt, const Ids& held, bool respell = true, int64_t media_start = -1) {
+int64_t cover(const Ids& prompt, const Ids& held, bool respell = true, int64_t image_pad = -1, int64_t video_pad = -1) {
     return slot_cover(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size(),
                       shared_start(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size()),
-                      respell, media_start, bytes);
+                      respell, image_pad, video_pad, bytes);
 }
 }  // namespace
 
@@ -54,10 +54,7 @@ int run_prefix_anchor_test() {
         // The reply's text is respelled, then an image is added later in the prompt.
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 12, 6};
         const HeldMeet m = meet(prompt, held);
-        check(m.held == 4 && m.resume == 3 && m.respelled(), "a held text reply meets before the later image");
-        check(respell_before_media(m, 5) && respell_before_media(m, 3) && respell_before_media(m, -1),
-              "an image at or after the resume boundary does not block respelling");
-        check(!respell_before_media(m, 2), "an image before the resume boundary blocks respelling");
+        check(m.held == 4 && m.resume == 3 && m.from == 2 && m.respelled(), "a held text reply meets before the later image");
         Ids out;
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 11, 1, 2, 4, 5, 12, 6}), "respelling preserves the later image and the text after it");
@@ -176,18 +173,28 @@ int run_prefix_anchor_test() {
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
     }
-    {   // respelling stops at the prompt's first media pad, but an exact prefix always stands
+    {   // a media pad in the respelled span blocks it; one before or after the span stands
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 12, 6};
-        check(cover(prompt, held, true, 5) == 4,
-              "a respelled held reply meets a later-image prompt when the pad is at or after resume");
-        check(cover(prompt, held, true, 3) == 4, "a pad at the resume boundary still lets the respell stand");
-        check(cover(prompt, held, true, 2) == 0, "a respelled reply does not meet past a pad before resume");
-        check(cover({10, 11, 12, 6}, {10, 11, 12}, true, 2) == 3, "an exact prefix stands even past the media start");
+        check(cover(prompt, held, true, 12) == 4, "a respelled reply before a later image stands");
+        check(cover({10, 12, 11, 1, 2, 4, 5}, {10, 12, 11, 3, 4}, true, 12) == 5,
+              "a respelled reply after an earlier image stands");
+        const Ids pic_held = {10, 11, 1, 2, 12, 6}, pic_prompt = {10, 11, 3, 12, 6, 4};
+        check(cover(pic_prompt, pic_held, true, 12) == 5, "a matching pad run inside the respelled span stands");
+        check(cover({10, 11, 12, 6}, {10, 11, 12}, true, 12) == 3, "an exact prefix stands past a media pad");
+        check(same_media_runs(pic_prompt.data(), 2, 5, pic_held.data(), 2, 6, 12, -1),
+              "the two spans carry the same pad run");
+        const Ids short_run = {10, 11, 1, 12, 6}, long_run = {10, 11, 1, 12, 12, 6};
+        check(!same_media_runs(long_run.data(), 2, 6, short_run.data(), 2, 5, 12, -1),
+              "a different pad run length does not match");
+        const Ids other_pad = {10, 11, 1, 13, 6};
+        check(!same_media_runs(short_run.data(), 2, 5, other_pad.data(), 2, 5, 12, 13),
+              "a different pad id does not match");
     }
-    {   // the spelling fallback stops at the media pad too
+    {   // the spelling fallback covers a matching media tail too
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3};
-        check(cover(prompt, held, true, 2) == 2, "the spelling fallback covers up to the media boundary");
-        check(cover(prompt, held, true, 1) == 0, "the spelling fallback does not cover past the media boundary");
+        check(cover(prompt, held, true, 12) == 2, "the spelling fallback covers a text tail");
+        const Ids held_pic = {10, 11, 1, 2, 12}, prompt_pic = {10, 11, 3, 12, 6};
+        check(cover(prompt_pic, held_pic, true, 12) == 4, "the spelling fallback covers matching media runs");
     }
     {   // a conversation parked in the RAM cache with a reply in the model's pieces: the cache matches by ids, so the
         // canonical prompt reaches it only through the root; respelled against the parked live ids it reaches them all
@@ -221,7 +228,7 @@ int run_prefix_anchor_test() {
         int offered = 0;
         HeldMeet m;
         Ids from;
-        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids) {
+        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids, const std::vector<basalt::core::ConversationImageKey>&) {
             ++offered;
             const HeldMeet k = meet(prompt, ids);
             if (k.held > m.held) { m = k; from = ids; }
@@ -236,8 +243,10 @@ int run_prefix_anchor_test() {
         pictured.live.imgs = {{2, 99}};
         cache.put(std::move(pictured));
         offered = 0;
-        cache.each_live_ids(true, [&](const std::vector<int32_t>&) { ++offered; });
-        check(offered == 1, "a parked conversation with pictures is not offered");
+        cache.each_live_ids(true, [&](const std::vector<int32_t>&, const std::vector<basalt::core::ConversationImageKey>& imgs) {
+            if (imgs.empty()) ++offered;
+        });
+        check(offered == 1, "a parked conversation with pictures is offered apart from the text ones");
     }
     constexpr int64_t ctx = 8 + 6 + 16;
     check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
@@ -254,13 +263,13 @@ int run_prefix_anchor_test() {
         HeldMeet best;
         int64_t cap = 0;
         const HeldMeet live{101, 100, false}, parked{102, 100, false};
-        check(respell_offer(live, 262125, 10, 262144, false, -1, 262135, best, cap), "live spelling fits");
-        check(!respell_offer(parked, 262125, 10, 262144, false, -1, 262135, best, cap) && best.held == 101 && cap == 10,
+        check(respell_offer(live, 262125, 10, 262144, false, false, 262135, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, false, 262135, best, cap) && best.held == 101 && cap == 10,
               "over-cap parked spelling leaves the qualified live spelling");
-        check(respell_offer(parked, 262125, 10, 262145, false, -1, 262135, best, cap) && best.held == 102 && cap == 10,
+        check(respell_offer(parked, 262125, 10, 262145, false, false, 262135, best, cap) && best.held == 102 && cap == 10,
               "the longer spelling wins when it fits");
         const HeldMeet over{103, 100, false};   // grown 262128, one past the backed cells; the context leaves it room
-        check(!respell_offer(over, 262125, 10, 262200, false, -1, 262127, best, cap) && best.held == 102,
+        check(!respell_offer(over, 262125, 10, 262200, false, false, 262127, best, cap) && best.held == 102,
               "a respell past the backed cells leaves the qualified one");
     }
     return failures == 0 ? 0 : 1;

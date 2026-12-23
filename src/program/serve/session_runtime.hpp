@@ -105,7 +105,8 @@ public:
     bool vram_park_live(int64_t kept, int64_t need_positions);
     bool vram_match(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec, size_t& index,
                     int64_t& tokens) const override;
-    void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const override;
+    void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&,
+                                                                const std::vector<ImgKey>&)>& f) const override;
     bool vram_take(size_t index, VramConversation& out) override;
     bool vram_restore(VramConversation& v, std::string& e) override;
     void vram_discard(VramConversation& v) override;
@@ -383,6 +384,7 @@ private:
     void slot_init(BSlot& sl) override;
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }
     Flow restore_image() override;
+    void respell_media_remap(const std::vector<ImgKey>& before, const std::vector<ImgKey>& after) override;
     void retain_image() override;
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }

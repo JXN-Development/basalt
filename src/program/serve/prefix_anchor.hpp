@@ -19,12 +19,29 @@ struct HeldMeet {
     int64_t held = 0;     ///< the tokens of the held sequence the prompt continues; 0: it does not
     int64_t resume = 0;   ///< where the prompt's own tokens go on after them
     bool exact = false;   ///< the held ids are the prompt's first tokens as they are
+    int64_t from = 0;     ///< where the held ids stop being the prompt's own (the first difference)
     bool respelled() const { return held > 0 && !exact; }
 };
 
-/// Whether a respelled held prefix ends before the first image (`-1` means no image).
-inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
-    return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
+/// Whether two token spans hold the same sequence of media pad runs (each run's pad id and length), ignoring text:
+/// a respell may carry media when the held run sequence lines up with the prompt's (the engine still checks image
+/// identities on restore).
+inline bool same_media_runs(const int32_t* a, int64_t a_from, int64_t a_to,
+                            const int32_t* b, int64_t b_from, int64_t b_to,
+                            int64_t image_pad, int64_t video_pad) {
+    if (image_pad < 0 && video_pad < 0) return true;
+    const auto is_pad = [&](int32_t id) { return id == image_pad || (video_pad >= 0 && id == video_pad); };
+    int64_t i = std::max<int64_t>(a_from, 0), j = std::max<int64_t>(b_from, 0);
+    for (;;) {
+        while (i < a_to && !is_pad(a[i])) ++i;
+        while (j < b_to && !is_pad(b[j])) ++j;
+        if (i >= a_to || j >= b_to) return i >= a_to && j >= b_to;
+        const int32_t id = a[i];
+        int64_t la = 0, lb = 0;
+        while (i < a_to && a[i] == id) { ++i; ++la; }
+        while (j < b_to && b[j] == id) { ++j; ++lb; }
+        if (la != lb) return false;
+    }
 }
 
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
@@ -36,7 +53,7 @@ template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
-    if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
+    if (k == h) return h < n ? HeldMeet{h, h, true, k} : HeldMeet{};
     if (!respell || k == 0) return {};
     int64_t i = k, j = k;
     size_t ioff = 0, joff = 0;
@@ -70,7 +87,7 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
         }
     }
     if (joff != 0 || j >= n) return {};
-    return {h, j, false};
+    return {h, j, false, k};
 }
 
 /// Answer tokens after respelling, or zero to keep the admitted prompt. Only a pass asking for all remaining
@@ -88,15 +105,15 @@ inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, 
 inline int64_t respell_grown(const HeldMeet& candidate, int64_t n) { return candidate.held + n - candidate.resume; }
 
 /// Why a candidate cannot stand as the respell: `Shorter` - a longer or equal spelling already stands;
-/// `PastMedia` - the media starts inside the span; `NoRoom` - the context leaves the answer no room; `PastCells` -
-/// the cells run out. The cells are judged last, so `PastCells` is the cells alone - the read writes K/V up to the
-/// grown length and backs nothing of its own.
+/// `PastMedia` - a media pad lies inside the respelled span; `NoRoom` - the context leaves the answer no room;
+/// `PastCells` - the cells run out. The cells are judged last, so `PastCells` is the cells alone - the read writes K/V
+/// up to the grown length and backs nothing of its own.
 enum class RespellRefusal { Eligible, Shorter, PastMedia, NoRoom, PastCells };
 
 inline RespellRefusal respell_refusal(const HeldMeet& candidate, const HeldMeet& best, int64_t n, int64_t want,
-                                      int64_t ctx, bool clip, int64_t first_image, int64_t backed) {
+                                      int64_t ctx, bool clip, bool past_media, int64_t backed) {
     if (candidate.held <= best.held) return RespellRefusal::Shorter;
-    if (first_image >= 0 && candidate.resume > first_image) return RespellRefusal::PastMedia;
+    if (past_media) return RespellRefusal::PastMedia;
     const int64_t grown = respell_grown(candidate, n);
     if (!respell_cap(grown, n, want, ctx, clip)) return RespellRefusal::NoRoom;
     if (grown > backed) return RespellRefusal::PastCells;
@@ -105,8 +122,8 @@ inline RespellRefusal respell_refusal(const HeldMeet& candidate, const HeldMeet&
 
 // Keep the longest eligible spelling and its answer cap together. An ineligible longer prefix cannot hide a shorter one.
 inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
-                         int64_t first_image, int64_t backed, HeldMeet& best, int64_t& best_cap) {
-    if (respell_refusal(candidate, best, n, want, ctx, clip, first_image, backed) != RespellRefusal::Eligible)
+                         bool past_media, int64_t backed, HeldMeet& best, int64_t& best_cap) {
+    if (respell_refusal(candidate, best, n, want, ctx, clip, past_media, backed) != RespellRefusal::Eligible)
         return false;
     best = candidate;
     best_cap = respell_cap(respell_grown(candidate, n), n, want, ctx, clip);
@@ -151,19 +168,20 @@ bool spells_the_prompt(const int32_t* prompt, int64_t n, const int32_t* held, in
 /// conversation goes on as this prompt (its reply the client sent back, cut into other pieces - `meet_held`, or the
 /// bytes of its tail spelling the prompt's; `shared` is the ids the two share), else 0 - two conversations that share
 /// a system prompt continue nothing of each other.  Never the prompt's last token, which starts the first window.
-/// `media_start` is the index of the prompt's first media pad token (`-1` = no media restriction): an exact prefix
-/// always stands, but a respelled held prefix or spelling fallback may not end past it.
+/// `image_pad` and `video_pad` are the prompt's media pad ids: an exact prefix always stands, and a respelled held
+/// prefix (or spelling fallback) stands when its media pad runs line up with the held ones.
 template <class Bytes>
 int64_t slot_cover(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, int64_t shared, bool respell,
-                   int64_t media_start, Bytes bytes) {
+                   int64_t image_pad, int64_t video_pad, Bytes bytes) {
     if (n <= 0 || h <= 0) return 0;
     const HeldMeet m = meet_held(prompt, n, held, h, respell, bytes);
     if (m.held > 0) {
-        if (!m.exact && media_start >= 0 && m.resume > media_start) return 0;
+        if (!m.exact && !same_media_runs(prompt, m.from, m.resume, held, m.from, m.held, image_pad, video_pad))
+            return 0;
         return std::min(m.held, n - 1);
     }
     if (shared >= n) return n - 1;                          // the prompt is the start of the slot's conversation
-    if (respell && shared > 0 && (media_start < 0 || shared <= media_start) &&
+    if (respell && shared > 0 && same_media_runs(prompt, shared, n, held, shared, h, image_pad, video_pad) &&
         spells_the_prompt(prompt, n, held, h, shared, bytes))
         return std::min(shared, n - 1);
     return 0;

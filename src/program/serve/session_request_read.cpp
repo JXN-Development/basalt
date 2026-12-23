@@ -87,6 +87,22 @@ std::string SessionRequest::rows_needed(int64_t from) const {
     return items.empty() ? items : "media rows needed " + items;
 }
 
+void SessionRequest::respell_media_remap(const std::vector<ImgKey>& before, const std::vector<ImgKey>& after) {
+    if (before.size() != after.size()) return;
+    if (blocks_.size() == before.size()) {
+        for (size_t i = 0; i < blocks_.size(); ++i)
+            if (blocks_[i].at == before[i].start) blocks_[i].at = after[i].start;
+        return;
+    }
+    size_t j = 0;
+    for (Block& b : blocks_) {
+        while (j < before.size() && before[j].start != b.at) ++j;
+        if (j >= before.size()) break;
+        b.at = after[j].start;
+        ++j;
+    }
+}
+
 // Each picture's (or video group's) rows from the request's embeddings file take `hdr[1]` pad tokens in the prompt;
 // models without an image-start marker may place adjacent pictures in one contiguous pad run.
 Flow SessionRequest::prepare_image() {
